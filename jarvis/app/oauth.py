@@ -17,6 +17,8 @@ from aiohttp import web
 from .policy import APIError
 
 CLIENT = 'jarvis-chatgpt'
+ACCESS_TOKEN_SECONDS = 15 * 60
+REFRESH_IDLE_SECONDS = 30 * 24 * 60 * 60
 ALL_SCOPES = {'jarvis:read', 'jarvis:control', 'jarvis:maintain'}
 
 
@@ -97,8 +99,9 @@ class OAuth:
             raise APIError(400, 'authorization_invalidated' if kind == 'flow' else 'invalid_grant')
         return data
 
-    def update(self, db, value, data):
-        db.execute('UPDATE artifacts SET data=? WHERE hash=?', (json.dumps(data), digest(value)))
+    def mark_refresh_used(self, db, value, data, expires):
+        db.execute('UPDATE artifacts SET expires=?, data=? WHERE hash=?',
+                   (expires, json.dumps({**data, 'used': True}), digest(value)))
 
     def revoke_family(self, db, family):
         for key, raw in db.execute("SELECT hash,data FROM artifacts WHERE kind IN ('access','refresh')").fetchall():
@@ -107,15 +110,17 @@ class OAuth:
                 value['revoked'] = True
                 db.execute('UPDATE artifacts SET data=? WHERE hash=?', (json.dumps(value), key))
 
-    def issue(self, db, scopes, family=None, deadline=None):
-        deadline = deadline or time.time() + 30*86400
+    def issue(self, db, scopes, family=None, now=None):
+        if now is None:
+            now = time.time()
+        refresh_expires = now + REFRESH_IDLE_SECONDS
         common = {'scopes': scopes, 'family': family or secrets.token_urlsafe(24),
-                  'deadline': deadline, 'resource': self.resource}
+                  'deadline': refresh_expires, 'resource': self.resource}
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        self.put(db, 'access', access, common, min(time.time()+900, deadline))
-        self.put(db, 'refresh', refresh, common, deadline)
+        self.put(db, 'access', access, common, now + ACCESS_TOKEN_SECONDS)
+        self.put(db, 'refresh', refresh, common, refresh_expires)
         return {'access_token': access, 'refresh_token': refresh, 'token_type': 'Bearer',
-                'expires_in': min(900, max(0, int(deadline-time.time()))), 'scope': ' '.join(scopes)}
+                'expires_in': ACCESS_TOKEN_SECONDS, 'scope': ' '.join(scopes)}
 
     def verify(self, header, scope=None):
         self.ready()
@@ -299,9 +304,10 @@ class OAuth:
                     else:
                         if values.get('scope') and set(values['scope'].split()) != set(refresh['scopes']):
                             raise APIError(400, 'invalid_scope')
-                        refresh['used'] = True
-                        self.update(db, values['refresh_token'], refresh)
-                        tokens = self.issue(db, refresh['scopes'], refresh['family'], refresh['deadline'])
+                        now = time.time()
+                        # Keep the consumed token detectable throughout the next idle window.
+                        self.mark_refresh_used(db, values['refresh_token'], refresh, now + REFRESH_IDLE_SECONDS)
+                        tokens = self.issue(db, refresh['scopes'], refresh['family'], now=now)
                 else:
                     raise APIError(400, 'unsupported_grant_type')
             if reuse:

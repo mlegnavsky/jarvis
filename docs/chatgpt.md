@@ -38,7 +38,7 @@ MCP transport podporuje verze `2025-06-18` a `2025-11-25`, s JSON odpověďmi be
 ## Relace, odpojení a rotace
 
 - Kód platí 60 sekund a je jednorázový, browserový souhlas 5 minut. Povinné PKCE S256, resource odpovídá přesně MCP URL, callback i issuer jsou kontrolované.
-- Access token platí nejvýše 15 minut. Refresh tokeny rotují, celá relace nejvýše 30 dní od přihlášení. Opakované použití starého refresh tokenu zneplatní celou rodinu; je nutné nové propojení. Po 30 dnech také.
+- Access token platí 15 minut. Každá úspěšná obnova vydá nový refresh token platný na 30 dní. Po 30 dnech bez obnovy je potřeba nové připojení. Opakované použití už spotřebovaného refresh tokenu do 30 dní od jeho výměny zneplatní celou rodinu tokenů.
 - Restart nezahodí platné relace. `/data/oauth.sqlite` obsahuje pouze otisky neprůhledných tokenů/kódů, oprávnění a expirace; samotné konfigurační klíče zůstávají v HA options/zálohách. Zacházet se zálohami jako s citlivými daty.
 - Odpojení v ChatGPT nemusí klientem vyvolat revocation. Okamžité serverové odpojení všech relací zajistí výměna `oauth_owner_secret` nebo `oauth_client_secret` a restart. Změna issueru nebo callback seznamu také ruší předchozí granty. `mcp_enabled: false` okamžitě po restartu zablokuje celé MCP/OAuth rozhraní.
 - OAuth `/oauth/revoke` s ověřením klienta zneplatní tokenovou rodinu. Nevyžaduje zveřejňování tokenů v chatu. Deník maximálně 10 000 artefaktů, expirované se průběžně uklízejí. Přihlášení má společný limit 10 pokusů za minutu; při HTTP 429 vyčkat minutu.

@@ -1,9 +1,12 @@
 import base64
 import hashlib
+import json
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -138,7 +141,8 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     data = self.oauth.load(db, 'flow', transaction)
                     data['generation'] = 'old'
-                    self.oauth.update(db, transaction, data)
+                    db.execute('UPDATE artifacts SET data=? WHERE hash=?',
+                               (json.dumps(data), digest(transaction)))
             response = await self.http.post('/oauth/consent', headers=headers, data={'transaction': transaction})
             self.assertEqual(response.status, 400)
             body = await response.json()
@@ -157,6 +161,30 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
         from app.policy import APIError
         with self.assertRaises(APIError):
             self.oauth.verify('Bearer '+rotated['access_token'], 'jarvis:read')
+
+    async def test_refresh_keeps_active_session_beyond_original_deadline(self):
+        start = time.time()
+        day = 24 * 60 * 60
+
+        async def refresh(tokens):
+            return await self.http.post('/oauth/token', data={
+                'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token'],
+                'client_id': 'jarvis-chatgpt', 'client_secret': OPTIONS['oauth_client_secret']})
+
+        with patch('app.oauth.time.time', return_value=start):
+            tokens = await (await self.exchange(await self.authorize())).json()
+        for elapsed_days in (29, 31):
+            with patch('app.oauth.time.time', return_value=start + elapsed_days * day):
+                response = await refresh(tokens)
+                self.assertEqual(response.status, 200, await response.text())
+                tokens = await response.json()
+                self.assertEqual(tokens['expires_in'], 900)
+                self.assertTrue(self.oauth.verify('Bearer '+tokens['access_token'], 'jarvis:read'))
+
+        with patch('app.oauth.time.time', return_value=start + 61 * day):
+            response = await refresh(tokens)
+            self.assertEqual(response.status, 400)
+            self.assertEqual((await response.json())['error'], 'invalid_grant')
 
     async def test_changed_config_invalidates_old_grant(self):
         tokens = await (await self.exchange(await self.authorize())).json()
