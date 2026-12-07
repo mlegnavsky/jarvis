@@ -125,3 +125,7 @@ Nový zdroj managed_sources/energy_weather/house-power.yaml je samostatný templ
 Hlavní dashboard, Spoty a detail baterie nyní odkazují na kanonickou spotřebu. Denní graf si žádá oba load IDs; atribut native_unreliable_since vymezuje přechod. Nativní nuly po známém přechodu se nesmí doplňovat za chybějící opravená měření. Soukromý starý archiv zůstává čitelný; nový senzor je v Recorderu a dlouhodobých statistikách, desetisekundový archiv zatím obsahuje původní IDS. Nepřepisovat minulost odhadem.
 
 Mobilní SVG má kompaktní stupnice nad kresbou, výšku240px a využívá přibližně86%šířky pro data. Dvouprstové přiblížení a vodorovný posun drží časový výřez přes HA aktualizace. Dostupné jsou také +/−/Celýden, jezdec a klávesnice. Syntetické handlery a geometrie testovány; skutečný iPhone/browser test nebyl proveden kvůli omezení prostředí. Po změně statickéhoJS musí klient znovu načíst přehled.
+
+## Ruční prodej do 40 % (7. prosince 2026)
+
+Karta Spoty v Podrobnostech a ovládání používá služby `jarvis_spot_control.start_sale_to_40` a `jarvis_spot_control.stop_sale_to_40`. Jednorázový pokyn může převzít běžný prodej přebytků po potvrzeném zastavení. Vyžaduje čerstvé měření, SOC nad 40 % a kladnou cenu výkupu po poplatku. Před exportem řadič nastaví a z měniče přečte 40 % ve všech šesti časových pásmech. Při dosažení hranice nebo ztrátě podmínek žádá zastavení a po potvrzení obnovuje původní hodnoty. Automatický plán má vlastní rezervu podle počasí. Okamžitá dodávka na displeji je celkový tok do sítě. Verze řízení prodeje 1.1.4.
