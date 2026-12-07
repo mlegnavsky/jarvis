@@ -15,3 +15,6 @@ pyatv==0.17.0
 
 # Actual public-identity and transport SDK contract used by the native candidate.
 aiosendspin[server]==10.3.0
+
+# Schema validation for native Home Assistant service fixtures.
+voluptuous==0.15.2

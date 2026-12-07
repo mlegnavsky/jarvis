@@ -1,4 +1,4 @@
-/* Spoty hub1.3.1. Render/read operations never invoke a device service. */
+/* Spoty hub. Render/read operations never invoke a device service. */
 (function(global){
 'use strict';
 const number=v=>typeof v==='number'&&Number.isFinite(v)?v:null;
@@ -7,6 +7,22 @@ const format=(v,d=2)=>number(v)===null?'—':v.toLocaleString('cs-CZ',{minimumFr
 const money=v=>format(v)+' Kč';
 const moneyChoice=(data,full,known)=>number(data?.[full])??number(data?.[known]);
 const currentNet=(sales,now=Date.now()/1000)=>sales?.price&&Number.isFinite(sales.price.start)&&Number.isFinite(sales.price.end)&&sales.price.start<=now&&now<sales.price.end?number(sales.price.net):null;
+function saleTo40Active(sales){
+ return sales?.active===true&&sales.mode==='battery'&&sales.battery_sale?.purpose==='manual_40';
+}
+function saleTo40Status(sales,grid){
+ if(grid!==null&&grid<0){
+  const stage=sales.observed?'Režim prodeje do 40 %':'Čekám na potvrzení prodeje do 40 %';
+  return stage+' · celková dodávka do sítě '+format(-grid/1000)+' kW.';
+ }
+ if(grid!==null&&grid>0)return 'Prodej do 40 % čeká na dodávku · odběr ze sítě '+format(grid/1000)+' kW.';
+ if(grid===null)return 'Režim prodeje do 40 % · čekám na měření toku do sítě.';
+ return 'Režim prodeje do 40 % · aktuální tok do sítě 0 kW.';
+}
+function freshSales(entity){
+ const stamp=Date.parse(entity?.last_reported||entity?.last_updated||'');
+ return Number.isFinite(stamp)&&Date.now()-stamp<60000&&stamp<=Date.now()+5000;
+}
 function shiftDate(key,period,step){
  const [y,m,d]=key.split('-').map(Number);let year=y,month=m-1,day=d;
  if(period==='month')month+=step;else if(period==='year')year+=step;else day+=step*(period==='week'?7:1);
@@ -56,7 +72,7 @@ class Hub{
    event.stopPropagation();host.dispatchEvent(new w.CustomEvent('hass-more-info',{detail:event.detail,bubbles:true,composed:true}));
   });
   $('date').value=this.date;
-  document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>this.action(b.dataset.action)));
+  document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>this.action(b.dataset.action,b.getAttribute('aria-pressed')==='true')));
   $('automatic').addEventListener('change',()=>this.action($('automatic').checked?'enable':'disable'));
   document.querySelectorAll('[data-period]').forEach(b=>b.addEventListener('click',()=>this.select(b.dataset.period,this.date)));
   $('date').addEventListener('change',()=>{if(/^\d{4}-\d{2}-\d{2}$/.test($('date').value))this.select(this.period,$('date').value);});
@@ -67,18 +83,18 @@ class Hub{
  }
  fit(){if(this.fitPending)return;this.fitPending=true;requestAnimationFrame(()=>{this.fitPending=false;try{const f=global.frameElement;if(!f)return;const height=Math.ceil($('app').getBoundingClientRect().height+4);if(Math.abs((this.frameHeight||0)-height)<3)return;this.frameHeight=height;f.style.height=height+'px';f.style.position='relative';f.style.display='block';const container=f.parentElement;if(container){container.style.paddingTop='0px';container.style.height=height+'px';}}catch{}});}
  update(){
-  const h=this.getHost();if(!h){this.renderMonitor(null,false);$('connection').textContent='Čekám na připojení HA';$('connection').className='live stale';return;}this.h=h;
+  const h=this.getHost();if(!h){this.h=null;this.renderActions({},false);this.renderMonitor(null,false);$('connection').textContent='Čekám na připojení HA';$('connection').className='live stale';return;}this.h=h;
   const entity=h.states['sensor.jarvis_energy_sales'],sales=entity?.attributes||{},prefs=sales.settings||{},requested=sales.automatic_requested??prefs.requested_automatic??prefs.automatic;
-  const stamp=Date.parse(entity?.last_reported||entity?.last_updated||'');const fresh=Number.isFinite(stamp)&&Date.now()-stamp<60000&&stamp<=Date.now()+5000;
+  const fresh=freshSales(entity);
   $('connection').textContent=fresh?'● Živá data':'Čekám na čerstvá data';$('connection').className=fresh?'live':'live stale';
   if(!this.busy)$('automatic').checked=!!requested;
   const stopping=sales.active&&sales.phase==='stopping',on=prefs.automatic&&!prefs.inhibited&&!(sales.profile_issues?.length)&&sales.healthy!==false;$('auto-status').textContent=stopping?'Ukončuji prodej':on?'Zapnuto':requested?'Pozastaveno':'Vypnuto';$('auto-status').className='badge '+(on?'on':requested?'wait':'');
   const net=fresh?currentNet(sales):null;$('net-price').textContent=format(net)+' Kč/kWh';
   const grid=this.read('sensor.inverter_grid_power'),pv=this.read('sensor.inverter_pv_power'),soc=this.read('sensor.inverter_battery');
   $('pv-live').textContent=format(pv===null?null:pv/1000)+' kW';$('soc-live').textContent=format(soc,0)+' %';$('grid-live').textContent=grid===null?'Síť —':(grid<0?'Prodáváme ':'Odebíráme ')+format(Math.abs(grid)/1000)+' kW';
-  const active=sales.active&&sales.mode==='pv';const state=active?(sales.observed?'Prodáváme přebytky · '+format(grid===null?null:Math.max(0,-grid)/1000)+' kW':'Zapínám prodej přebytků…'):(sales.active&&sales.mode==='bias'?'Malý trvalý přetok · cíl '+(sales.bias_policy?.target_export_w??20)+' W':sales.reason||'Čekám na stav řízení.');
+  const active=sales.active&&sales.mode==='pv';const state=saleTo40Active(sales)?saleTo40Status(sales,grid):active?(sales.observed?'Prodáváme přebytky · '+format(grid===null?null:Math.max(0,-grid)/1000)+' kW':'Zapínám prodej přebytků…'):(sales.active&&sales.mode==='bias'?'Malý trvalý přetok · cíl '+(sales.bias_policy?.target_export_w??20)+' W':sales.reason||'Čekám na stav řízení.');
   $('sale-state').className='muted'+(sales.error||prefs.inhibited?' status-fault':'');
-  $('sale-state').textContent=fresh?(stopping?(sales.error||'Čekám na fyzické potvrzení ukončení prodeje.'):state):'Stav řízení není čerstvý; zobrazené údaje se mohou opožďovat.';
+  $('sale-state').textContent=fresh?(stopping?(sales.error||(saleTo40Active(sales)?'Ukončuji prodej do 40 % · čekám na potvrzení měniče.':'Čekám na fyzické potvrzení ukončení prodeje.')):state):'Stav řízení není čerstvý; zobrazené údaje se mohou opožďovat.';
   const tr=global.JarvisMessages?.translate||((s)=>s);
   this.renderMonitor(sales.supervision,fresh);
   $('sale-state').textContent=tr($('sale-state').textContent);
@@ -93,7 +109,7 @@ class Hub{
   if(fresh&&detail.length)$('sale-state').textContent=detail.join(' ');
   this.renderActions(sales,fresh);
   const policy=sales.policy||{};
-  if($('plan-limits'))$('plan-limits').textContent='Rezerva '+(sales.sale_floor_soc??policy.sale_soc??60)+' % · nejvýše '+format((policy.max_w??9300)/1000,1)+' kW · konec při rezervě nebo na konci plánu.';
+  if($('plan-limits'))$('plan-limits').textContent='Rezerva automatického prodeje '+(sales.sale_floor_soc??policy.sale_soc??60)+' % · nejvýše '+format((policy.max_w??9300)/1000,1)+' kW · konec při rezervě nebo na konci plánu.';
   if($('sale-fee'))$('sale-fee').textContent='Po poplatku '+format(policy.sale_fee??.3)+' Kč/kWh';
   if($('purchase-price'))$('purchase-price').textContent=format(policy.purchase_rate??5)+' Kč/kWh';
   const block=sales.selected_block,clock=v=>new Date(v*1000).toLocaleTimeString('cs-CZ',{timeZone:'Europe/Prague',hour:'2-digit',minute:'2-digit'});
@@ -159,27 +175,33 @@ class Hub{
   const charge=chargeEntity?.attributes||{};
   const chargeOn=chargeFresh&&charge.active===true;
   const pvOn=fresh&&sales.active===true&&sales.mode==='pv';
-  const manualOn=fresh&&sales.active===true&&sales.mode==='battery';
-  const states={surplus:[pvOn,pvOn?'■ Stop přebytků':'▶ Prodat přebytky'],charge:[chargeOn,chargeOn?'■ Stop dobíjení':'▶ Dobít baterii'],manual:[manualOn,manualOn?'■ Stop vlastního prodeje':'▶ Vlastní prodej'],stop:[false,'■ Zastavit vše']};
+  const quickOn=fresh&&saleTo40Active(sales);
+  const manualOn=fresh&&sales.active===true&&sales.mode==='battery'&&!quickOn;
+  const states={sale40:[quickOn,quickOn?'■ Zastavit prodej do 40 %':'▶ Prodat z baterie do 40 %'],surplus:[pvOn,pvOn?'■ Stop přebytků':'▶ Prodat přebytky'],charge:[chargeOn,chargeOn?'■ Stop dobíjení':'▶ Dobít baterii'],manual:[manualOn,manualOn?'■ Stop vlastního prodeje':'▶ Vlastní prodej'],stop:[false,'■ Zastavit vše']};
   document.querySelectorAll('[data-action]').forEach(button=>{
    const entry=states[button.dataset.action];if(!entry)return;
    button.setAttribute('aria-pressed',String(entry[0]));
    button.className=(button.dataset.action==='stop'?'danger ':'')+(entry[0]?'running':'');
-   button.textContent=entry[1];button.disabled=this.busy;
+   button.textContent=entry[1];button.disabled=this.busy||(button.dataset.action==='sale40'&&!fresh);
   });
   if(chargeOn){
    const phase=chargeEntity.state;
    $('sale-state').textContent=phase==='restoring'?'Ukončuji dobíjení a obnovuji nastavení…':phase==='starting'?'Spouštím dobíjení…':charge.charging_observed?'Dobíjení běží · potvrzeno měřením.':'Dobíjení zapnuto · čekám na naměřený výkon.';
   }
  }
- async action(kind){
+ async action(kind,shownActive){
   if(this.busy||!this.h)return;
-  const sales=this.h.states['sensor.jarvis_energy_sales']?.attributes||{};
+  const salesEntity=this.h.states['sensor.jarvis_energy_sales'];
+  const sales=salesEntity?.attributes||{};
+  if(kind==='sale40'&&(!freshSales(salesEntity)||shownActive!==saleTo40Active(sales))){
+   this.update();return;
+  }
   const charge=this.h.states['sensor.jarvis_spot_control']?.attributes||{};
-  if(kind==='manual'&&!(sales.active&&sales.mode==='battery')){const w=global.parent;w.history.pushState(null,'','/hlavni-prehled/vlastni-prodej');w.dispatchEvent(new w.Event('location-changed'));return;}
+  if(kind==='manual'&&(!(sales.active&&sales.mode==='battery')||saleTo40Active(sales))){const w=global.parent;w.history.pushState(null,'','/hlavni-prehled/vlastni-prodej');w.dispatchEvent(new w.Event('location-changed'));return;}
   this.busy=true;this.error='';$('action-error').hidden=true;document.querySelectorAll('[data-action],#automatic').forEach(b=>b.disabled=true);
   try{
    if(kind==='enable'||kind==='disable')await this.h.callService('jarvis_spot_control','set_sales_automatic',{enabled:kind==='enable'});
+   else if(kind==='sale40')await this.h.callService('jarvis_spot_control',saleTo40Active(sales)?'stop_sale_to_40':'start_sale_to_40',{});
    else if(kind==='surplus')await this.h.callService('jarvis_spot_control',sales.active&&sales.mode==='pv'?'stop_sale':'start_sale',sales.active&&sales.mode==='pv'?{}:{mode:'pv',power_w:sales.policy?.max_w??9300,duration_minutes:15});
    else if(kind==='manual')await this.h.callService('jarvis_spot_control','stop_sale',{});
    else if(kind==='charge')await this.h.callService('jarvis_spot_control',charge.active?'stop_restore':'start_test',{});

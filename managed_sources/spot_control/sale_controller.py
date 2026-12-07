@@ -27,7 +27,15 @@ class SaleController:
  def active(self):return bool(self.record.get('before'))
  def _health_evidence(self):
   callback=getattr(self,'health_report',None)
-  return copy.deepcopy(callback()) if callback else {'healthy':self.healthy(),'transient_only':False,'issues':[]}
+  report=copy.deepcopy(callback()) if callback else {'healthy':self.healthy(),'transient_only':False,'issues':[]}
+  states=self.read()
+  missing=[entity for entity in self.record.get('expected',{}) if states.get(entity) in (None,'unknown','unavailable')]
+  if missing:
+   issues=report.setdefault('issues',[])
+   issues.extend({'code':'unavailable','entity_id':entity,'value':states.get(entity),
+                  'source':'control_state','expected':'available control readback'} for entity in missing)
+   report.update(healthy=False,transient_only=all(i.get('code') in ('missing','unavailable','stale') for i in issues))
+  return report
  def _validate_write(self):
   price=number(self.price())
   health=self._health_evidence()
@@ -40,12 +48,15 @@ class SaleController:
   try:await self.save(copy.deepcopy(self.record))
   except Exception:
    if guard:raise
- def _conflicts(self,states):
+ def _conflicts(self,states,*,ignore_unavailable=False):
   conflicts=self.record.setdefault('conflicts',{})
   expected=self.record.get('expected',{})
   pending=self.record.get('pending',{})
   for entity,value in list(expected.items()):
    actual=states.get(entity)
+   # Missing readback is evidence of lost communication, not an owner edit.
+   # Only protective cleanup may defer this comparison; start/renew stay strict.
+   if ignore_unavailable and actual in (None,'unknown','unavailable'):continue
    if entity in pending and same_setting(actual,pending[entity]):
     expected[entity]=pending.pop(entity);continue
    if not same_setting(actual,value):
@@ -160,7 +171,7 @@ class SaleController:
  async def _stop(self,reason='manual'):
   if not self.active:return
   if number(self.reported()) is not None and number(self.reported())>self.record.get('enabled_at',float('inf')):
-   self._conflicts(self.read())
+   self._conflicts(self.read(),ignore_unavailable=True)
   self.record.setdefault('stop_reason',reason)
   self.record['phase']='stopping'
   self.record['protection_conflict']=False
@@ -234,7 +245,7 @@ class SaleController:
    now=self.clock();old=self.record['deadline'];stamp=number(self.reported());states=self.read()
    soc=number(states.get('sensor.inverter_battery'));price=number(self.price())
    policy=self.policy() if hasattr(self,'policy') else {'pv_soc':97,'home_soc':30}
-   if not old-60<=now<old or not self.healthy() or price is None or soc is None or stamp is None or not 0<=now-stamp<30:return False
+   if not old-60<=now<old or not self._health_evidence().get('healthy') or price is None or soc is None or stamp is None or not 0<=now-stamp<30:return False
    if mode=='pv' and (price<=0 or soc<policy['pv_soc']):return False
    if mode=='bias' and (soc<=policy['home_soc'] or not self.observed):return False
    if self.record.get('stop_attempt_failed') or self.record.get('conflicts') or self._conflicts(states):return False
@@ -271,7 +282,7 @@ class SaleController:
   missing=[entity for entity,value in (('sensor.inverter_grid_power',grid),('sensor.inverter_battery',soc)) if value is None]
   covered={i.get('entity_id') for i in health.get('issues',[]) if isinstance(i,dict) and i.get('code') in ('missing','unavailable')}
   if missing and not (transient_health(health) and set(missing)<=covered):triggers.append('missing_measurement')
-  if wrong_mode:triggers.append('mode_changed')
+  if wrong_mode and not (transient_health(health) and states.get(MODE) in (None,'unknown','unavailable')):triggers.append('mode_changed')
   house_support=mode=='pv' and self.record.get('purpose')=='automatic' and grid is not None and grid<-100 and batt is not None and batt>200
   if mode=='pv' and grid is not None and grid<-100 and batt is not None and batt>200 and not house_support:triggers.append('battery_discharge')
   bias_excess=False

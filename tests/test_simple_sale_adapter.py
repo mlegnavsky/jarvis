@@ -24,6 +24,8 @@ class FakeBattery:
   self.record={'before':{'143':9300},'id':'battery-test','phase':'armed','power_w':power_w,'minimum_soc':minimum_soc,
    'start':start,'end':min(start+duration_minutes*60,kwargs.get('window_end',float('inf'))),'purpose':kwargs.get('purpose'),'observed':False,'maximum_power_w':kwargs.get('maximum_power_w',power_w)}
   await self.save(self.record)
+ async def raise_reserve(self,value):
+  if self.record.get('purpose')=='automatic':self.record['minimum_soc']=max(self.record.get('minimum_soc',60),value)
  async def tick(self):pass
  async def adjust_power(self,power):self.adjustments.append(power);self.record['power_w']=power;await self.save(self.record)
  async def stop(self,reason='manual'):
@@ -53,6 +55,53 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.assertEqual(proof['context']['health']['issues'][-1]['source'],'refresh_sale_controls')
   self.refresh();await self.ticks[0]();self.clock[0]+=31;self.refresh();await self.ticks[0]()
   self.assertTrue(data['settings']['automatic']);self.assertFalse(data['settings']['inhibited'])
+ async def test_complete_control_unavailability_recovers_without_fabricated_conflicts(self):
+  data=await self.setup();data['settings'].update(automatic=True,requested_automatic=True,bias_enabled=True,bias_verified=False)
+  self.hass.states.async_set('sensor.inverter_battery',55);self.refresh();await self.ticks[0]()
+  self.assertTrue(data['controller'].active)
+  device=self.hass.config_entries.async_entries('solarman')[0].runtime_data.device;real=device.execute;failed=False
+  missing={}
+  async def timeout_once(code,address,count=1,**kw):
+   nonlocal failed
+   if failed:
+    for entity,value in missing.items():
+     if self.hass.states.get(entity).state=='unavailable':self.hass.states.async_set(entity,value)
+   if not failed and code==3 and address==142 and count==36:
+    failed=True
+    for entity in data['controller'].record['expected']:
+     state=self.hass.states.get(entity)
+     if state:missing[entity]=state.state;self.hass.states.async_set(entity,'unavailable')
+    raise TimeoutError('Simulated complete communication outage')
+   return await real(code,address,count=count,**kw)
+  device.execute=timeout_once;self.clock[0]+=26;self.refresh();await self.ticks[0]()
+  self.assertTrue(failed);self.assertFalse(data['controller'].active)
+  recovery=data['settings'].get('measurement_recovery') or {}
+  self.assertTrue(recovery.get('pending'),str(data['settings']))
+  proof=data['settings']['last_sale_stop']
+  self.assertFalse(proof['conflicts'])
+  self.assertEqual(proof['context']['health']['issues'][-1]['entity_id'],'native_controls')
+  self.assertEqual(proof['context']['health']['issues'][-1]['source'],'refresh_sale_controls')
+  self.refresh();await self.ticks[0]();self.clock[0]+=31;self.refresh();await self.ticks[0]()
+  self.assertTrue(data['settings']['automatic']);self.assertFalse(data['settings']['inhibited'])
+ async def test_control_outage_inside_read_cache_window_still_recovers(self):
+  data=await self.setup();data['settings'].update(automatic=True,requested_automatic=True,bias_enabled=True)
+  self.hass.states.async_set('sensor.inverter_battery',55);self.refresh();await self.ticks[0]()
+  c=data['controller'];original={}
+  for entity in c.record['expected']:
+   state=self.hass.states.get(entity)
+   if state:original[entity]=state.state;self.hass.states.async_set(entity,'unavailable')
+  write=c.write
+  async def restored_write(entity,value):
+   for key,previous in original.items():
+    if self.hass.states.get(key).state=='unavailable':self.hass.states.async_set(key,previous)
+   await write(entity,value)
+  c.write=restored_write
+  self.clock[0]+=5;self.refresh();await self.ticks[0]()
+  self.assertFalse(c.active)
+  self.assertTrue(data['settings'].get('measurement_recovery',{}).get('pending'),str(data['settings']['last_sale_stop']))
+  self.refresh();await self.ticks[0]();self.clock[0]+=31;self.refresh();await self.ticks[0]()
+  self.assertTrue(data['settings']['automatic']);self.assertFalse(data['settings']['inhibited'])
+
  async def test_native_timeout_cannot_mask_simultaneous_export_limit(self):
   data=await self.setup();data['settings'].update(automatic=True,requested_automatic=True,bias_enabled=True)
   self.hass.states.async_set('sensor.inverter_battery',55);self.refresh();await self.ticks[0]()
@@ -66,6 +115,86 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   device.execute=timeout_with_excess;self.clock[0]+=26;self.refresh();await self.ticks[0]()
   self.assertFalse((data['settings'].get('measurement_recovery') or {}).get('pending',False))
   self.assertIn('export_limit',data['settings']['last_sale_stop']['context']['triggers'])
+ async def test_idle_profile_admission_timeout_does_not_disable_owner_schedule(self):
+  data=await self.setup();data['settings'].update(automatic=True,requested_automatic=True,bias_enabled=False)
+  self.hass.states.async_set('sensor.inverter_battery',50)
+  self.clock[0]+=61;self.refresh()
+  device=self.hass.config_entries.async_entries('solarman')[0].runtime_data.device
+  read=device.modbus.get_response;failed=False
+  async def timeout_once(code,address,count=1,**kw):
+   nonlocal failed
+   if not failed:
+    failed=True;raise TimeoutError('idle native snapshot')
+   return await read(code,address,count=count,**kw)
+  device.modbus.get_response=timeout_once
+  await self.ticks[0]()
+  self.assertTrue(failed)
+  self.assertTrue(data['settings']['automatic'])
+  self.assertFalse(data['settings'].get('inhibited',False))
+  self.assertFalse(data['controller'].active);self.assertFalse(data['battery_controller'].active)
+
+ async def test_completed_today_keeps_history_and_prepares_best_tomorrow(self):
+  from test_upcoming_plan import rows,stamp
+  data=await self.setup();self.clock[0]=stamp('2026-11-06')+21*3600
+  proof={'day':'2026-11-06','start':self.clock[0]-7200,'end':self.clock[0]-1,'sale_id':'complete','reason':'reserve'}
+  data['settings'].update(completed_battery_plan=proof,selected_block=proof)
+  tomorrow=rows('2026-11-07')
+  quotes=[{'time':datetime.fromtimestamp(r['start'],timezone.utc).isoformat(),'eur_mwh':400 if 64<=i<72 else 100} for i,r in enumerate(tomorrow)]
+  self.hass.states.async_set('sensor.jarvis_spot_ote',1,{'fetched_at':datetime.fromtimestamp(self.clock[0],timezone.utc).isoformat(),'rate':25,'rows':quotes})
+  self.refresh();await self.ticks[0]();await data['report']()
+  state=self.hass.states.get('sensor.jarvis_energy_sales').attributes
+  self.assertEqual(state['next_plan']['status'],'ready')
+  self.assertEqual(state['next_plan']['block']['start'],stamp('2026-11-07')+16*3600)
+  self.assertEqual(data['settings']['completed_battery_plan'],proof)
+  self.assertFalse(data['battery_controller'].active)
+
+ async def test_saved_next_day_plan_promotes_at_midnight_without_losing_started_best_quarter(self):
+  from test_upcoming_plan import rows,stamp
+  from upcoming_plan import build_next_plan
+  data=await self.setup();tomorrow=rows('2026-11-07');prepared=build_next_plan(tomorrow,stamp('2026-11-06'),120)
+  self.clock[0]=stamp('2026-11-07')+5
+  data['settings'].update(next_plan=prepared,selected_block={'day':'2026-11-06','start':stamp('2026-11-06'),'end':stamp('2026-11-06')+7200},completed_battery_plan={'day':'2026-11-06','reason':'reserve'})
+  quotes=[{'time':datetime.fromtimestamp(r['start'],timezone.utc).isoformat(),'eur_mwh':52} for r in tomorrow]
+  self.hass.states.async_set('sensor.jarvis_spot_ote',1,{'fetched_at':datetime.fromtimestamp(self.clock[0],timezone.utc).isoformat(),'rate':25,'rows':quotes})
+  self.refresh();await self.ticks[0]()
+  self.assertEqual(data['settings']['selected_block']['start'],stamp('2026-11-07'))
+  self.assertEqual(data['settings']['selected_block']['day'],'2026-11-07')
+  self.assertEqual(data['settings']['completed_battery_plan']['day'],'2026-11-06')
+
+ async def test_complete_prepared_plan_replaces_earlier_partial_tomorrow_selection(self):
+  from test_upcoming_plan import rows,stamp
+  from upcoming_plan import build_next_plan
+  data=await self.setup();prices=rows('2026-11-07')
+  for r in prices[64:72]:r['net']=9.7
+  prepared=build_next_plan(prices,stamp('2026-11-06'),120)
+  self.clock[0]=stamp('2026-11-07')+5
+  data['settings'].update(next_plan=prepared,selected_block={'day':'2026-11-07','start':stamp('2026-11-07')+3600,'end':stamp('2026-11-07')+10800,'block_minutes':120,'average_net':1})
+  quotes=[{'time':datetime.fromtimestamp(r['start'],timezone.utc).isoformat(),'eur_mwh':400 if 64<=i<72 else 52} for i,r in enumerate(prices)]
+  self.hass.states.async_set('sensor.jarvis_spot_ote',1,{'fetched_at':datetime.fromtimestamp(self.clock[0],timezone.utc).isoformat(),'rate':25,'rows':quotes})
+  self.refresh();await self.ticks[0]()
+  self.assertEqual(data['settings']['selected_block']['start'],prepared['block']['start'])
+
+ async def test_midnight_price_correction_discards_stale_selection_and_chooses_new_best(self):
+  from test_upcoming_plan import rows,stamp
+  from upcoming_plan import build_next_plan
+  data=await self.setup();prices=rows('2026-11-07')
+  prepared=build_next_plan(prices,stamp('2026-11-06'),120)
+  self.clock[0]=stamp('2026-11-07')+5
+  data['settings'].update(next_plan=prepared,selected_block=dict(prepared['block']))
+  quotes=[{'time':datetime.fromtimestamp(r['start'],timezone.utc).isoformat(),'eur_mwh':400 if 64<=i<72 else 52} for i,r in enumerate(prices)]
+  self.hass.states.async_set('sensor.jarvis_spot_ote',1,{'fetched_at':datetime.fromtimestamp(self.clock[0],timezone.utc).isoformat(),'rate':25,'rows':quotes})
+  self.refresh();await self.ticks[0]()
+  self.assertEqual(data['settings']['selected_block']['start'],stamp('2026-11-07')+16*3600)
+
+ async def test_next_plan_report_rechecks_prices_even_without_an_execution_tick(self):
+  from test_upcoming_plan import rows,stamp
+  from upcoming_plan import build_next_plan
+  data=await self.setup();self.clock[0]=stamp('2026-11-06')+21*3600
+  data['settings']['next_plan']=build_next_plan(rows('2026-11-07'),self.clock[0],120)
+  self.hass.states.async_set('sensor.jarvis_spot_ote',1,{'fetched_at':datetime.fromtimestamp(self.clock[0]-2101,timezone.utc).isoformat(),'rate':25,'rows':[]})
+  self.clock[0]+=11;self.refresh();await data['report']()
+  self.assertEqual(self.hass.states.get('sensor.jarvis_energy_sales').attributes['next_plan']['status'],'waiting_prices')
+
  async def test_report_file_failure_is_visible_without_removing_permanent_history(self):
   data=await self.setup();original=self.hass.async_add_executor_job
   async def failing(fn,*args):
@@ -175,6 +304,23 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.assertFalse(health['healthy']);self.assertTrue(health['transient_only'])
   self.assertEqual(health['issues'][0]['entity_id'],'sensor.inverter_battery')
 
+ async def test_weather_reserve_drives_automatic_start_and_failed_forecast_blocks_only_battery(self):
+  data=await self.setup();self.weather_kwh=15
+  data['settings'].update(automatic=True,requested_automatic=True,bias_enabled=False)
+  q=math.ceil(self.clock[0]/900)*900;self.clock[0]=q;self.prices(q)
+  self.hass.states.async_set('sensor.inverter_battery',85);self.refresh();await self.ticks[0]()
+  self.assertTrue(data['battery_controller'].starts,str(self.hass.states.get('sensor.jarvis_energy_sales').attributes.get('weather_reserve')))
+  self.assertEqual(data['battery_controller'].starts[-1][2],60)
+  self.weather_kwh=1;self.refresh();await self.ticks[0]()
+  self.assertIn('reserve',data['battery_controller'].stops)
+
+ async def test_weather_unavailable_does_not_stop_explicit_manual_battery_sale(self):
+  data=await self.setup();b=data['battery_controller']
+  data['weather_planning']['snapshot']=lambda *args,**kwargs:{'required_soc':100,'reason':'Chybí počasí'}
+  b.record={'id':'manual','purpose':'manual','before':{'143':9300},'phase':'running','start':self.clock[0],'end':self.clock[0]+600,'power_w':500,'maximum_power_w':500,'minimum_soc':60}
+  self.hass.states.async_set('sensor.inverter_battery',90);self.refresh();await self.ticks[0]()
+  self.assertTrue(b.active);self.assertFalse(b.stops)
+
  asyncSetUp=fixtures.AdapterTests.asyncSetUp
  asyncTearDown=fixtures.AdapterTests.asyncTearDown
  service=fixtures.AdapterTests.service
@@ -243,18 +389,19 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.assertFalse(data['settings'].get('verification_resume_auto',False))
   self.assertEqual(self.hass.states.get('sensor.jarvis_energy_sales').attributes['autonomous_verification']['state'],'disabled')
 
- async def test_ha_leaves_bias_running_when_sun_prevents_meaningful_battery_proof(self):
+ async def test_ha_keeps_house_supply_when_sun_prevents_meaningful_battery_proof(self):
   data=await self.autonomous_setup(pv=3000);await self.ticks[0]()
   self.assertEqual(data['battery_controller'].starts,[])
-  self.assertTrue(data['controller'].active);self.assertEqual(data['controller'].record['mode'],'bias')
+  self.assertFalse(data['controller'].active)
+  self.assertTrue(data['settings']['automatic']);self.assertFalse(data['settings']['bias_enabled'])
 
  async def test_retired_verification_metadata_cannot_interrupt_production(self):
   data=await self.autonomous_setup(pv=3000);await self.ticks[0]()
-  self.assertTrue(data['controller'].active)
+  self.assertFalse(data['controller'].active)
   data['settings']['auto_verification']={'kind':'retired','state':'failed'}
   self.refresh();await self.ticks[0]()
   self.assertEqual(data['battery_controller'].starts,[])
-  self.assertTrue(data['settings']['automatic']);self.assertTrue(data['controller'].active)
+  self.assertTrue(data['settings']['automatic']);self.assertFalse(data['controller'].active)
 
  async def test_owner_stop_cancels_pending_automatic_verification_resume(self):
   data=await self.autonomous_setup();await self.ticks[0]();self.clock[0]+=185;self.refresh();await self.ticks[0]();await data['stop']()
@@ -469,7 +616,7 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
    values.update({f'number.inverter_program_{i}_soc':30,f'number.inverter_program_{i}_power':10000,
     f'select.inverter_program_{i}_charging':'Disabled',f'time.inverter_program_{i}_time':f'{(i-1)*4:02d}:00:00'})
   for key,value in values.items():self.hass.states.async_set(key,value)
-  registers={0:5,98:1,109:175,111:1,130:0,142:2,143:9300,145:0,146:255,213:200,219:200,340:12000}
+  registers={0:5,98:1,108:175,109:175,111:1,130:0,142:2,143:9300,145:0,146:255,212:200,213:200,218:300,219:200,340:12000}
   for address in range(98,112):registers.setdefault(address,0)
   for address in range(142,178):registers.setdefault(address,0)
   for i in range(6):registers.update({148+i:i*400,154+i:10000,166+i:30,172+i:0})
@@ -488,6 +635,8 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
    if address in (142,143,145,104) and count==1:return [self.device_registers[address]]
    return [registers.get(address+i,0) for i in range(count)]
   self.hass.config_entries.async_entries('solarman')[0].runtime_data.device.execute=execute
+  self.weather_kwh=30
+  SimpleAdapterTests.weather_fixture(self)
   await self.module.async_setup_sales(self.hass,{},types.SimpleNamespace(active=False))
   data=self.hass.data[self.module.KEY]
   data['controller'].clock=lambda:self.clock[0]
@@ -498,7 +647,14 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.refresh();await self.ticks[0]()
   return data
 
+ def weather_fixture(self):
+  from test_weather_reserve import fixture
+  w,_,_=fixture(self.weather_kwh,datetime.fromtimestamp(self.clock[0],ZoneInfo('Europe/Prague')).date().isoformat())
+  w['fetched_at']=datetime.fromtimestamp(self.clock[0],timezone.utc).isoformat()
+  self.hass.states.async_set('sensor.jarvis_pocasi_zitenice','ready',w)
+
  def refresh(self):
+  if hasattr(self,'weather_kwh'):SimpleAdapterTests.weather_fixture(self)
   for state in self.hass.states.async_all():
    state.last_updated=state.last_reported=datetime.fromtimestamp(self.clock[0],timezone.utc)
 
@@ -599,7 +755,7 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.assertTrue(data['controller'].active);self.assertTrue(data['settings']['automatic'])
   self.assertFalse(data['settings'].get('inhibited',False))
 
- async def test_scheduled_production_needs_only_valid_block_and_soc_above_sixty(self):
+ async def test_scheduled_production_requires_capacity_then_starts_above_weather_floor(self):
   data=await self.setup();data['settings'].update(automatic=True,pv_verified=True,battery_verified=False)
   start=math.ceil(self.clock[0]/900)*900;self.clock[0]=start;self.prices(start)
   self.hass.states.async_set('sensor.inverter_battery',61)
@@ -607,7 +763,10 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.hass.states.async_set('sensor.inverter_load_power','unavailable')
   data['planning']['snapshot']=lambda:(_ for _ in ()).throw(ValueError('No forecast'))
   self.refresh();await self.ticks[0]()
-  battery=data['battery_controller'];self.assertTrue(battery.active)
+  battery=data['battery_controller'];self.assertFalse(battery.active)
+  self.hass.states.async_set('number.inverter_battery_capacity',460)
+  self.hass.states.async_set('sensor.inverter_load_power',1000)
+  self.refresh();await self.ticks[0]();self.refresh();await self.ticks[0]();self.assertTrue(battery.active,str(self.hass.states.get('sensor.jarvis_energy_sales').attributes.get('weather_reserve')))
   self.assertEqual(battery.starts[0][0],9300);self.assertEqual(battery.starts[0][2],60)
   self.assertFalse(data['settings']['battery_verified'])
   self.hass.states.async_set('sensor.inverter_battery',60);self.refresh();await self.ticks[0]()
@@ -674,7 +833,8 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.hass.states.async_set('sensor.inverter_battery',99);self.hass.states.async_set('sensor.inverter_pv_power',0)
   self.hass.states.async_set('sun.sun','above_horizon');self.refresh();await self.ticks[0]()
   self.assertFalse(data['battery_controller'].active)
-  self.assertEqual(data['controller'].record.get('mode'),'bias')
+  self.assertFalse(data['controller'].active)
+  self.assertTrue(data['settings']['automatic'])
 
  async def test_fixed_battery_commission_and_strict_acceptance_keep_auto_off(self):
   data=await self.setup();self.prices(math.floor(self.clock[0]/900)*900);self.refresh()
@@ -773,5 +933,15 @@ class SimpleAdapterTests(unittest.IsolatedAsyncioTestCase):
   self.assertTrue(data['battery_controller'].active)
   self.assertTrue(data['settings']['automatic'])
 
+
+
+ async def test_future_charge_proof_is_archived_and_bad_temperature_removes_credit(self):
+  data=await self.setup();q=math.ceil(self.clock[0]/900)*900;self.clock[0]=q;self.prices(q);self.refresh();await self.ticks[0]()
+  p=self.hass.states.get('sensor.jarvis_energy_sales').attributes['weather_reserve']
+  self.assertGreater(p['charge_limit_kw'],0);self.assertEqual(p['charge_evidence']['registers'][108],175)
+  self.assertIsInstance(p['charge_evidence']['voltage_reported_at'],float)
+  self.hass.states.async_set('sensor.inverter_battery_temperature',60);self.refresh();await self.ticks[0]()
+  p=self.hass.states.get('sensor.jarvis_energy_sales').attributes['weather_reserve']
+  self.assertEqual(p['charge_limit_kw'],0);self.assertEqual(p['battery_charge_credit_kwh'],0)
 
 if __name__=='__main__':unittest.main()

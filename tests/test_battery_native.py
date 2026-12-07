@@ -85,6 +85,178 @@ class BatteryNativeTests(unittest.IsolatedAsyncioTestCase):
         await self.advance(10)
         self.assertTrue(self.controller.observed)
 
+    async def manual_to_40(self):
+        await self.start(purpose='manual_40', minimum_soc=40, duration_minutes=None, ha_controlled=True)
+
+    async def test_manual_floor_writes_and_verifies_native_protection_before_export(self):
+        self.states['soc'] = 41
+        await self.manual_to_40()
+        self.assertEqual(self.writes[:6], [(a, 40) for a in range(166, 172)])
+        self.assertNotIn((142, 0), self.writes)
+        await self.enable()
+        self.assertEqual(self.reg[142], 0)
+        self.assertEqual(self.controller.record['minimum_soc'], 40)
+        await self.controller.raise_reserve(100)
+        self.assertEqual(self.controller.record['minimum_soc'], 40)
+        await self.advance(soc=40)
+        self.assertEqual(self.reg[142], 2)
+        await self.finish_stop()
+        self.assertEqual(self.reg, self.original)
+        self.assertEqual(self.controller.last_stop['reason'], 'reserve')
+
+    async def test_partial_floor_setup_never_enables_export_and_recovers_after_restart(self):
+        self.fail_addresses.add(168)
+        with self.assertRaises(OSError):
+            await self.manual_to_40()
+        self.assertNotIn((142, 0), self.writes)
+        self.assertEqual(self.reg[166], 40)
+        self.fail_addresses.clear()
+        self.controller = self.make_controller(self.saved)
+        await self.finish_stop()
+        self.assertEqual(self.reg, self.original)
+        self.assertNotIn((142, 0), self.writes)
+
+    def delay_native_writes(self, seconds):
+        write = self.controller.native_write
+
+        async def slow_write(address, value):
+            await write(address, value)
+            self.now += seconds
+            self.states['reported_at'] = self.now
+
+        self.controller.native_write = slow_write
+
+    async def test_healthy_slow_writes_can_prepare_all_floor_slots(self):
+        started = self.now
+        self.delay_native_writes(12)
+        await self.manual_to_40()
+        self.assertGreater(self.now - started, 60)
+        await self.controller.tick()
+        self.assertEqual(self.reg[142], 0)
+        self.assertEqual([self.reg[a] for a in range(166, 172)], [40] * 6)
+
+    async def test_slow_setup_at_end_of_positive_price_cannot_enable_export(self):
+        self.now = self.quotes[-1]['end'] - 35
+        self.states['reported_at'] = self.now
+        self.delay_native_writes(12)
+        with self.assertRaisesRegex(ValueError, 'arming_expired'):
+            await self.manual_to_40()
+        self.assertNotIn((142, 0), self.writes)
+        if self.controller.active:
+            await self.finish_stop()
+        self.assertEqual(self.reg, self.original)
+
+    async def test_native_floor_keeps_protection_until_export_stop_is_confirmed(self):
+        await self.manual_to_40()
+        await self.enable()
+        self.fail_addresses.add(142)
+        await self.advance(soc=40)
+        self.assertTrue(self.controller.active)
+        self.assertEqual([self.reg[a] for a in range(166, 172)], [40] * 6)
+        self.fail_addresses.clear()
+        await self.finish_stop()
+        self.assertEqual(self.reg, self.original)
+
+    async def test_conflicting_owner_floor_is_preserved_during_manual_stop(self):
+        await self.manual_to_40()
+        await self.enable()
+        self.reg[169] = 45
+        await self.advance(31)
+        await self.finish_stop()
+        self.assertEqual(self.reg, {**self.original, 169:45})
+        self.assertIn('169', self.controller.last_stop['conflicts'])
+
+    async def test_manual_session_continues_across_hour_then_stops_before_unpriced_quarter(self):
+        await self.manual_to_40()
+        await self.enable()
+        initial_end = self.controller.record['end']
+        await self.advance(3601)
+        self.assertTrue(self.controller.active)
+        extra = {'start':initial_end, 'end':initial_end+900, 'net':1}
+        later = {'start':initial_end+1800, 'end':initial_end+2700, 'net':1}
+        await self.controller.tick(quotes=self.quotes+[extra, later])
+        self.assertEqual(self.controller.record['end'], extra['end'])
+        self.now = extra['end']
+        self.states['reported_at'] = self.now
+        await self.controller.tick(quotes=self.quotes+[extra, later])
+        await self.finish_stop()
+        self.assertEqual(self.controller.last_stop['reason'], 'price')
+
+    async def test_forty_floor_permission_is_scoped_to_its_own_mode(self):
+        self.states['soc'] = 50
+        for purpose in ('manual', 'automatic'):
+            with self.subTest(purpose=purpose), self.assertRaises(ValueError):
+                await self.start(purpose=purpose, minimum_soc=40, ha_controlled=True)
+        for settings in ({'minimum_soc':39}, {'duration_minutes':5}, {'ha_controlled':False}):
+            values = dict(purpose='manual_40', minimum_soc=40, duration_minutes=None, ha_controlled=True)
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                await self.start(**{**values, **settings})
+        self.assertFalse(self.writes)
+
+    async def test_weather_reserve_only_raises_active_automatic_floor_without_native_writes(self):
+        await self.controller.start(500,5,60,self.quotes,purpose='automatic')
+        before=list(self.writes)
+        await self.controller.raise_reserve(75)
+        self.assertEqual(self.controller.record['minimum_soc'],75)
+        self.assertEqual(self.controller.record['plan']['minimum_soc'],75)
+        await self.controller.raise_reserve(60)
+        self.assertEqual(self.controller.record['minimum_soc'],75)
+        self.assertEqual(self.writes,before)
+        self.states.update(soc=74,reported_at=self.now)
+        await self.controller.tick()
+        await self.finish_stop()
+        self.assertFalse(self.controller.active)
+        self.assertEqual(self.controller.last_stop['reason'],'reserve')
+
+    async def test_automatic_native_read_timeout_produces_recoverable_confirmed_stop(self):
+        from telemetry_health import recoverable_battery_stop
+        await self.start(purpose='automatic');await self.enable()
+        self.states['health']={'healthy':True,'transient_only':False,'issues':[]}
+        real=self.controller.native_read;failed=False
+        async def timeout_once():
+            nonlocal failed
+            if not failed:
+                failed=True;raise TimeoutError('Native snapshot timeout at142/36')
+            return await real()
+        self.controller.native_read=timeout_once
+        await self.advance(31)
+        await self.finish_stop()
+        proof=self.controller.last_stop
+        self.assertTrue(recoverable_battery_stop(proof),str(proof))
+        self.assertEqual(proof['failure_context']['health']['issues'][-1]['source'],'battery_native_audit')
+        self.assertEqual([self.reg[166+i] for i in range(6)],[30]*6)
+
+    async def test_native_read_timeout_crossing_plan_end_still_completes_deadline(self):
+        await self.start(purpose='automatic');await self.enable()
+        self.states['health']={'healthy':True,'transient_only':False,'issues':[]}
+        self.now=self.controller.record['end']-1;self.states['reported_at']=self.now
+        real=self.controller.native_read;failed=False
+        async def timeout_once():
+            nonlocal failed
+            if not failed:
+                failed=True;self.now+=2;self.states['reported_at']=self.now
+                raise TimeoutError('snapshot crossed deadline')
+            return await real()
+        self.controller.native_read=timeout_once
+        await self.controller.tick();await self.finish_stop()
+        self.assertEqual(self.controller.last_stop['reason'],'deadline')
+
+    async def test_native_timeout_cannot_mask_new_export_limit_violation(self):
+        from telemetry_health import recoverable_battery_stop
+        await self.start(purpose='automatic');await self.enable()
+        self.states['health']={'healthy':True,'transient_only':False,'issues':[]}
+        real=self.controller.native_read;failed=False
+        async def timeout_once():
+            nonlocal failed
+            if not failed:
+                failed=True;self.states['grid_w']=-9600;raise TimeoutError('snapshot')
+            return await real()
+        self.controller.native_read=timeout_once
+        await self.advance(31)
+        await self.finish_stop()
+        self.assertEqual(self.controller.last_stop['reason'],'export_limit')
+        self.assertFalse(recoverable_battery_stop(self.controller.last_stop))
+
     async def test_ha_sale_rejects_actual_native_reserve_below_fixed_thirty_without_writes(self):
         for i in range(6):self.reg[166+i]=10
         for purpose in ('automatic','manual'):

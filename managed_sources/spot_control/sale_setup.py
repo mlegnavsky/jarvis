@@ -13,16 +13,20 @@ from homeassistant.helpers.storage import Store
 from .sales import measurement_guard,price_at,market_rows,number,after_stop
 from .sale_controller import SaleController
 from .journal import Journal
-from .history_view import HistoryView,DiagnosticsView
+from .history_view import HistoryView,DiagnosticsView,DailyEvidenceView
+from .daily_evidence import daily_snapshot
 from .diagnostics import diagnostic_snapshot
 from .native_window import NativeWindow,WRITABLE
 from .planning_setup import async_setup_planning
+from .weather_reserve_setup import async_setup_weather_reserve
+from .charge_credit import charge_limit
 from .simple_sales import choose_daily_block,size_sale
+from .upcoming_plan import build_next_plan,valid_prepared_block
 from .battery_native import BatterySaleController,WRITABLE as BATTERY_WRITABLE
 from .native_clock import sync_native_clock
 from .native_snapshot import read_snapshot
 from .native_plan import native_clock_acceptable
-from .native_zero_target import set_zero_target, GRID_TARGET_W
+from .native_zero_target import set_zero_target, GRID_TARGET_W, target_confirmed
 from .solar_inputs import capacity_basis, house_power, cycle_acceptance
 from .supervision import Supervisor
 from .commissioning_completion import finish as finish_verification
@@ -33,12 +37,16 @@ from .owner_settings import DEFAULTS as POLICY_DEFAULTS,validate as validate_pol
 
 DOMAIN='jarvis_spot_control'
 KEY=DOMAIN+'_sales'
-VERSION='1.0.3'
+VERSION='1.1.4'
 AUTO_EXPORT_LIMIT=9300
 
 async def async_setup_sales(hass,config,charge_controller):
  store=Store(hass,1,KEY);saved=await store.async_load() or {}
  prefs={'automatic':False,'power_w':500,'minutes':3,'source':'pv','pv_verified':False,'battery_verified':False,'bias_verified':False,'bias_enabled':True,'auto_verification_enabled':False,'verification_resume_auto':False,**saved.get('settings',{})}
+ # Export First/CAP20 limited AC supply to home in the live installation.
+ # Preserve automatic PV/scheduled intent; ordinary CT mode supplies the home.
+ prefs['bias_enabled']=False
+ prefs['bias_disabled_reason']='Běžný provoz: nativní cíl odběru20 W. Malý trvalý prodej vypnutý; napájení domu má přednost, prodávají se přebytky a podle cenového plánu.'
  prefs.setdefault('policy',dict(POLICY_DEFAULTS))
  def policy():return {**POLICY_DEFAULTS,**prefs.get('policy',{})}
  def cap():return policy()['max_w']
@@ -54,8 +62,10 @@ async def async_setup_sales(hass,config,charge_controller):
  if cycle_acceptance(prefs.get('battery_sale_proof'))['failed']:
   prefs.update(automatic=False,battery_verified=False,inhibited=True)
  journal=await hass.async_add_executor_job(Journal,Path(hass.config.path('.storage','jarvis_energy_sales.sqlite')))
- lock=asyncio.Lock();command_lock=asyncio.Lock();history_lock=asyncio.Lock();report_lock=asyncio.Lock();ready=False;last_reason='Připravuji měření.';last_decision=None;last_report=0;native_program={};window=None;battery=None;last_native_read=0;planning=None;last_power_adjust=0;measurement_healthy_since=None;house_profile_confirmed=False;profile_issues=[]
- supervisor=Supervisor(hass)
+ lock=asyncio.Lock();command_lock=asyncio.Lock();history_lock=asyncio.Lock();report_lock=asyncio.Lock();ready=False;last_reason='Připravuji měření.';last_decision=None;last_report=0;native_program={};charge_evidence={'registers':{},'captured_at':0};window=None;battery=None;last_native_read=0;planning=None;last_power_adjust=0;weather_planning=None;measurement_healthy_since=None;house_profile_confirmed=False;profile_issues=[]
+ incidents=await hass.async_add_executor_job(journal.recent_kind,'supervision_incident',20)
+ supervisor=Supervisor(hass,incidents=[r['payload'] for r in incidents])
+ last_daily_bucket=None;daily_error=''
  archive_error='';runtime_error='';report_error='';last_health_signature=None
  def home_plan():
   try:
@@ -66,6 +76,22 @@ async def async_setup_sales(hass,config,charge_controller):
    return result
   except Exception:
    return {'required_soc':100,'quality':'insufficient','reason':'Plán rezervy není dostupný; baterii ponechávám domu.','estimated_house_kwh':None,'credited_pv_kwh':None,'history_error':'Výpočet rezervy čeká.','feasible':False}
+ def weather_plan(block=None):
+  try:
+   if block is None:
+    selected=prefs.get('selected_block')
+    block=selected if isinstance(selected,dict) and number(selected.get('end')) is not None and selected['end']>time.time() else (build_next_plan(quotes(),time.time(),policy()['block_minutes']).get('block'))
+   if weather_planning:
+    limit=charge_limit(charge_evidence['registers'],charge_evidence['captured_at'],time.time(),fresh_number('sensor.inverter_battery_voltage'),fresh_number('sensor.inverter_battery_temperature'))
+    result=weather_planning['snapshot'](block,capacity()['capacity_kwh'],policy()['sale_soc'],charge_limit_kw=limit)
+    result['charge_evidence_at']=charge_evidence['captured_at']
+    result['charge_evidence']={'registers':dict(charge_evidence['registers']),'captured_at':charge_evidence['captured_at'],'voltage_v':fresh_number('sensor.inverter_battery_voltage'),'temperature_c':fresh_number('sensor.inverter_battery_temperature'),'voltage_reported_at':source_stamp('sensor.inverter_battery_voltage'),'temperature_reported_at':source_stamp('sensor.inverter_battery_temperature')}
+    return result
+  except Exception:pass
+  return {'required_soc':100,'quality':'unavailable','reason':'Výpočet rezervy podle počasí není dostupný; baterii ponechávám domu.'}
+ def sale_floor(block=None):
+  active_floor=battery.record.get('minimum_soc',60) if battery and battery.active and battery.record.get('purpose')=='automatic' else 60
+  return max(policy()['sale_soc'],weather_plan(block)['required_soc'],active_floor)
  async def save_record(record):
   await store.async_save({'settings':dict(prefs),'transaction':record,'native_window':window.record if window else saved.get('native_window',{}),'battery_sale':battery.record if battery else saved.get('battery_sale',{})})
  async def persist_settings():await save_record(c.record)
@@ -106,6 +132,10 @@ async def async_setup_sales(hass,config,charge_controller):
    if not 0<=time.time()-issued<=2100:return None
    return price_at(a.get('rows',[]),time.time(),a.get('rate'),policy()['sale_fee'])
   except (KeyError,TypeError,ValueError):return None
+ def source_stamp(entity_id):
+  state=hass.states.get(entity_id)
+  at=(getattr(state,'last_reported',None) or getattr(state,'last_updated',None)) if state else None
+  return at.timestamp() if at else None
  def fresh_number(entity_id,max_age=30):
   state=hass.states.get(entity_id)
   if state is None:return None
@@ -126,7 +156,22 @@ async def async_setup_sales(hass,config,charge_controller):
   if len(raw)>4096:raise ValueError('One-day override is too large')
   return json.loads(raw)
  async def select_block(rows):
-  now=time.time()
+  now=time.time();day=datetime.fromtimestamp(now,ZoneInfo('Europe/Prague')).date().isoformat()
+  prepared=(prefs.get('next_plan') or {}).get('block')
+  completed=prefs.get('completed_battery_plan') or {}
+  if isinstance(prepared,dict) and prepared.get('day')==day and completed.get('day')!=day:
+   if valid_prepared_block(prepared,rows,now,policy()['block_minutes']):
+    prefs['selected_block']=dict(prepared);await persist_settings()
+    await event('prepared_daily_block_promoted',{'selected_block':prepared})
+   else:
+    # A price correction or gap invalidates an earlier automatic selection too.
+    # The ordinary chooser below may select a new complete future window.
+    prefs.pop('selected_block',None);await persist_settings()
+    await event('prepared_daily_block_invalidated',{'day':day})
+  upcoming=build_next_plan(rows,now,policy()['block_minutes'])
+  if upcoming!=prefs.get('next_plan'):
+   prefs['next_plan']=upcoming;await persist_settings()
+   await event('next_day_plan_prepared',upcoming)
   override=today_override(await hass.async_add_executor_job(read_today_override),rows,now)
   if override:
    previous=prefs.get('selected_block') or {}
@@ -175,7 +220,7 @@ async def async_setup_sales(hass,config,charge_controller):
    cutoff=local.replace(hour=23,minute=40,second=0,microsecond=0).timestamp()
    block={**block,'end':min(block['end'],cutoff)}
   return choose_operation(block=block,price=p,soc=soc,pv_w=pv,house_w=house(),now=time.time(),
-                          policy=policy(),settings=prefs,states=read())
+                          policy={**policy(),'sale_soc':sale_floor(block)},settings=prefs,states=read())
  def health_report():
   samples={}
   for entity_id in (*MEASUREMENTS,*STATUS):
@@ -263,6 +308,7 @@ async def async_setup_sales(hass,config,charge_controller):
    date=datetime(2000+(clock[0]>>8),clock[0]&255,clock[1]>>8,clock[1]&255,clock[2]>>8,clock[2]&255,tzinfo=ZoneInfo('Europe/Prague'))
    native_program={'captured_at':datetime.now(timezone.utc).isoformat(),'clock_local':date.isoformat(),'clock_error_seconds':date.timestamp()-time.time(),'clock_registers':clock,'registers_146_177':program,'max_pv_power_raw':pv[0],'bms_discharge_limit_a':bms[1],'bms_max_discharge_limit_a':bms[7],
     'register_104':controls[6],'register_109':controls[11],'native_grid_target_w':controls[6],'configured_discharge_current_a':controls[11]}
+   charge_evidence.update(registers={108:controls[10],212:bms[0],218:bms[6]},captured_at=time.time())
    prefs['native_grid_target_w']=controls[6]
   except Exception as exc:native_program={'error':type(exc).__name__+': '+str(exc)[:120]}
  async def write(entity,value,readback_required=True):
@@ -307,7 +353,9 @@ async def async_setup_sales(hass,config,charge_controller):
   if runtime is None:raise ValueError('Inverter is not ready')
   return runtime.device
  async def native_test_read():
-  return await read_snapshot(native_device())
+  result=await read_snapshot(native_device())
+  charge_evidence.update(registers={k:result['registers'].get(k) for k in (108,212,218)},captured_at=time.time())
+  return result
  async def native_test_write(address,value):
   if address not in WRITABLE|BATTERY_WRITABLE:raise ValueError('Native register is outside commissioning scope')
   device=native_device()
@@ -462,7 +510,19 @@ async def async_setup_sales(hass,config,charge_controller):
    prefs['last_diagnostic_stop']={**proof,'mode':'battery_commission','stopped_at':time.time()}
    prefs['native_window_proof']=dict(proof);await persist_settings()
   proof=battery.last_stop
-  if battery.active or not proof or prefs.get('handled_battery_stop_id')==proof.get('id'):return
+  if battery.active or not proof:return
+  if proof.get('purpose')=='manual_40':
+   if (prefs.get('last_manual_40_stop') or {}).get('id')==proof.get('id'):return
+   result={**proof,'mode':'battery','stopped_at':time.time()}
+   prefs['last_manual_40_stop']=result
+   clean=proof.get('stop_verified') is True and not proof.get('conflicts') and proof.get('reason') in ('reserve','price','manual','recovery')
+   if not clean:prefs.update(automatic=False,inhibited=True,measurement_recovery={})
+   # A confirmed temporary override must leave the automatic recovery's own
+   # latest stop, controller proof and deduplication ID together.
+   if not (prefs.get('measurement_recovery') or {}).get('pending'):prefs['last_diagnostic_stop']=result
+   await persist_settings()
+   return
+  if prefs.get('handled_battery_stop_id')==proof.get('id'):return
   prefs['measurement_recovery']={}
   prefs['handled_battery_stop_id']=proof.get('id');prefs['battery_sale_proof']=dict(proof)
   prefs.update(complete_battery_plan(prefs,proof,time.time()))
@@ -554,6 +614,41 @@ async def async_setup_sales(hass,config,charge_controller):
    if valid_until is not None and time.time()>valid_until:raise ValueError('Povel před provedením vypršel.')
    await c.start('pv',power,minutes,minimum_soc=60,purpose=purpose)
    last_reason='Ruční prodej · čekám na potvrzení dodávky.'
+ async def start_sale_to_40(call):
+  nonlocal last_reason
+  async with lock:
+   if battery.active and battery.record.get('purpose')=='manual_40':
+    if battery.record.get('phase')=='stopping':raise ValueError('Čekám na potvrzení ukončení ručního prodeje.')
+    return
+   if not ready or window.active or battery.active or charge_controller.active:
+    raise ValueError('Nejprve ukonči probíhající nabíjení, bateriový prodej nebo test.')
+   if not healthy():raise ValueError('Prodej vyžaduje čerstvé měření a zdravý měnič i baterii.')
+   soc=fresh_number('sensor.inverter_battery')
+   if soc is None or not 40<soc<=100:raise ValueError('Prodej do 40 % vyžaduje čerstvý stav baterie nad 40 %.')
+   price=current_price()
+   if not price or price['net']<=0:raise ValueError('Prodej vyžaduje kladnou aktuální výkupní cenu po poplatku.')
+   if c.active:
+    if c.record.get('mode') not in ('pv','bias') or c.record.get('purpose') not in ('manual','automatic') or c.record.get('phase')=='stopping':
+     raise ValueError('Nejprve ukonči probíhající test nebo vyčkej na potvrzení zastavení.')
+    previous=c.record['id']
+    await c.stop('manual_handoff')
+    await handle_stop()
+    proof=c.last_stop or {}
+    if c.active or proof.get('id')!=previous or not proof.get('stop_verified') or proof.get('reason')!='manual_handoff' or proof.get('conflicts'):
+     raise ValueError('Předchozí prodej dosud nepotvrdil bezpečné ukončení.')
+   await verify_baseline()
+   try:await battery.start(cap(),None,40,quotes(),purpose='manual_40',maximum_power_w=cap(),ha_controlled=True)
+   except Exception:
+    await handle_native_stops()
+    raise
+   last_reason='Ruční prodej do 40 % · čekám na naměřenou dodávku.'
+  await report()
+ async def stop_sale_to_40(call):
+  async with lock:
+   if battery.active and battery.record.get('purpose')=='manual_40':
+    await battery.stop('manual')
+    await handle_native_stops()
+  await report()
  async def stop_sale(requested_off=True):
   changes={'automatic':False,'requested_automatic':False if requested_off else prefs.get('requested_automatic',False),'verification_resume_auto':False,'commission_cancelled':True,'commission_attempted':True}
   async with lock:
@@ -575,16 +670,16 @@ async def async_setup_sales(hass,config,charge_controller):
  def snapshot():
   p=current_price();entity=hass.states.get('sensor.inverter_battery')
   return {'version':VERSION,'ready':ready,'active':active(),'observed':bool(window.record.get('observed')) if window.active else battery.observed if battery.active else c.observed,'phase':'native_test' if window.active else battery.record.get('phase','idle') if battery.active else c.record.get('phase','idle'),'native_program':native_program,'native_test':{k:v for k,v in window.record.items() if k!='before'},'native_test_error':window.error,
-   'battery_sale':{k:v for k,v in battery.record.items() if k not in ('before','expected','pending')},'battery_sale_error':battery.error,'native_start':battery.record.get('start'),'selected_block':prefs.get('selected_block'),'sale_policy':'block_and_soc','automatic_battery_policy':'scheduled_above_60','automatic_battery_requires_commission':False,'sale_floor_soc':policy()['sale_soc'],
-   'bias_status':({'average_grid_w':c.record.get('bias_average_w'),'target_export_w':policy()['bias_w']} if c.active and c.record.get('mode')=='bias' else None),'bias_policy':{'enabled':prefs.get('bias_enabled',True),'target_export_w':policy()['bias_w'],'minimum_soc':home_floor(),'resume_soc':policy()['resume_soc'],'verified':prefs.get('bias_verified',False),'ha_required':True},'charging_active':charge_controller.active,'capacity':capacity(),'house_power_w':house(),'last_cycle':cycle_acceptance(prefs.get('battery_sale_proof')),'settings':dict(prefs),'policy':policy(),'policy_revision':policy_revision(policy()),'automatic_requested':bool(prefs.get('requested_automatic')),'autonomous_verification':autonomous_state(),'measurement_recovery':dict(prefs.get('measurement_recovery') or {}),'pv_surplus_soc':policy()['pv_soc'],'last_stop':prefs.get('last_sale_stop'),'diagnostic_stop':prefs.get('last_diagnostic_stop') or prefs.get('last_sale_stop'),'reason':('Ověřovací test baterie · '+window.record.get('phase','')+f" · 500 W / 5 minut / rezerva {window.record.get('minimum_soc',95)} %." if window.active else 'Automatika pozastavena po zásahu ochrany. '+(c.error or battery.error or 'Čeká na odeznění příčiny a potvrzení bezpečného režimu.') if prefs.get('inhibited') else last_reason),'error':window.error if window.active else battery.error if battery.active else c.error or runtime_error,'price':p,
+   'battery_sale':{k:v for k,v in battery.record.items() if k not in ('before','expected','pending')},'battery_sale_error':battery.error,'native_start':battery.record.get('start'),'selected_block':prefs.get('selected_block'),'next_plan':build_next_plan(quotes(),time.time(),policy()['block_minutes']),'sale_policy':'block_and_soc','automatic_battery_policy':'scheduled_weather_reserve','automatic_battery_requires_commission':False,'sale_floor_soc':sale_floor(),
+   'bias_status':({'average_grid_w':c.record.get('bias_average_w'),'target_export_w':policy()['bias_w']} if c.active and c.record.get('mode')=='bias' else None),'bias_policy':{'enabled':prefs.get('bias_enabled',True),'disabled_reason':prefs.get('bias_disabled_reason',''),'target_export_w':policy()['bias_w'],'minimum_soc':home_floor(),'resume_soc':policy()['resume_soc'],'verified':prefs.get('bias_verified',False),'ha_required':True},'charging_active':charge_controller.active,'capacity':capacity(),'house_power_w':house(),'last_cycle':cycle_acceptance(prefs.get('battery_sale_proof')),'settings':dict(prefs),'policy':policy(),'policy_revision':policy_revision(policy()),'automatic_requested':bool(prefs.get('requested_automatic')),'autonomous_verification':autonomous_state(),'measurement_recovery':dict(prefs.get('measurement_recovery') or {}),'pv_surplus_soc':policy()['pv_soc'],'last_stop':prefs.get('last_sale_stop'),'diagnostic_stop':prefs.get('last_diagnostic_stop') or prefs.get('last_sale_stop'),'reason':('Ověřovací test baterie · '+window.record.get('phase','')+f" · 500 W / 5 minut / rezerva {window.record.get('minimum_soc',95)} %." if window.active else 'Ruční prodej do 40 %.' if battery.active and battery.record.get('purpose')=='manual_40' else 'Automatika pozastavena po zásahu ochrany. '+(c.error or battery.error or 'Čeká na odeznění příčiny a potvrzení bezpečného režimu.') if prefs.get('inhibited') else last_reason),'error':window.error if window.active else battery.error if battery.active else c.error or runtime_error,'price':p,
    'mode':'battery_commission' if window.active else 'battery' if battery.active else c.record.get('mode'),'power_w':500 if window.active else battery.record.get('power_w') if battery.active else c.record.get('power_w'),'deadline':window.record.get('end') if window.active else battery.record.get('end') if battery.active else c.record.get('deadline'),
-   'grid_target_w':GRID_TARGET_W,'native_grid_target_w':prefs.get('native_grid_target_w'),'grid_target_confirmed':prefs.get('zero_target_proof',{}).get('verified') is True and len(prefs.get('zero_target_proof',{}).get('read_shapes',[]))==2 and prefs.get('zero_target_proof',{}).get('actual_w')==GRID_TARGET_W and prefs.get('native_grid_target_w')==GRID_TARGET_W,'grid_import_policy':f"Malý přetok {policy()['bias_w']:g} W; domácí rezerva {home_floor():g} %; plánovaný prodej do {policy()['sale_soc']:g} %.",'automatic_limit_w':cap(),'healthy':healthy(),'health':health_report(),'profile_issues':list(profile_issues),'completed_battery_plan':prefs.get('completed_battery_plan'),'battery_soc':number(entity.state) if entity else None,
-   'telemetry':telemetry_snapshot(),'history_error':archive_error,'report_error':report_error,'planning':home_plan(),'notice':'Časové ukončení vyžaduje běžící řízení; při jeho výpadku může pokračovat PV export pod nativním limitem.'}
+   'grid_target_w':GRID_TARGET_W,'native_grid_target_w':prefs.get('native_grid_target_w'),'grid_target_confirmed':target_confirmed(native_program,time.time()),'grid_import_policy':(prefs['bias_disabled_reason'] if not prefs.get('bias_enabled') else f"Malý přetok {policy()['bias_w']:g} W; domácí rezerva {home_floor():g} %; plánovaný prodej do {policy()['sale_soc']:g} %."),'automatic_limit_w':cap(),'healthy':healthy(),'health':health_report(),'profile_issues':list(profile_issues),'completed_battery_plan':prefs.get('completed_battery_plan'),'battery_soc':number(entity.state) if entity else None,
+   'telemetry':telemetry_snapshot(),'history_error':archive_error,'report_error':report_error,'planning':home_plan(),'weather_reserve':weather_plan(),'notice':'Časové ukončení vyžaduje běžící řízení; při jeho výpadku může pokračovat PV export pod nativním limitem.'}
  def write_report(body):
   path=Path(hass.config.path('jarvis_workspace','sales-runtime.json'));path.parent.mkdir(exist_ok=True)
   temp=path.with_suffix('.tmp');temp.write_text(json.dumps(body,ensure_ascii=False,allow_nan=False));temp.replace(path)
  async def report(_now=None):
-  nonlocal last_report,report_error,last_health_signature,archive_error
+  nonlocal last_report,report_error,last_health_signature,archive_error,last_daily_bucket,daily_error
   if report_lock.locked():return
   async with report_lock:
    body=snapshot()
@@ -603,6 +698,20 @@ async def async_setup_sales(hass,config,charge_controller):
    except Exception as exc:
     body['supervision']={'status':'error','alerts':[],'error':type(exc).__name__}
     hass.states.async_set('sensor.jarvis_solar_dohled','error',{'friendly_name':'Dohled nad solárem','error':type(exc).__name__})
+   try:
+    while supervisor.pending_history:
+     incident=supervisor.pending_history[0]
+     await event('supervision_incident',incident)
+     supervisor.pending_history.pop(0)
+    now=time.time();bucket=int(now//300)
+    if last_daily_bucket!=bucket:
+     finance=hass.data.get('jarvis_energy_finance',{}).get('snapshot')
+     daily=daily_snapshot(hass.states.get,body,finance() if callable(finance) else None,now)
+     await hass.async_add_executor_job(journal.append_periodic,'energy_daily_snapshot',daily,now)
+     await flush_history();last_daily_bucket=bucket
+    daily_error=''
+   except Exception as exc:daily_error='Trvalá historie dohledu čeká: '+type(exc).__name__
+   body['evidence_history']={'retention':'permanent','snapshot_seconds':300,'error':daily_error,'notice':'Detailní10s průběh je v soukromém archivu; přehledy a události v místní trvalé historii.'}
    hass.states.async_set('sensor.jarvis_energy_sales',body['phase'],{'friendly_name':'Prodej elektřiny',**body})
    states=read();source_ok=prefs['source'] in ('pv','battery') and not house_profile_issues(states)
    base_ok=states.get('select.inverter_work_mode')=='Zero Export To CT' and states.get('switch.inverter_export_surplus')=='off' and number(states.get('number.inverter_export_surplus_power')) is not None
@@ -744,11 +853,14 @@ async def async_setup_sales(hass,config,charge_controller):
     if window.active:
      await window.tick();await handle_native_stops();last_reason=f"Ověřuji nativní časové ukončení baterie · 500 W / 5 minut / rezerva {window.record.get('minimum_soc',95)} %.";return
     if battery.active:
+     if battery.record.get('purpose')=='automatic':await battery.raise_reserve(sale_floor(battery.record.get('business_block') or prefs.get('selected_block')))
      if battery.record.get('purpose')=='automatic' and fresh_number('sensor.inverter_battery') is not None and fresh_number('sensor.inverter_battery')<=battery.record.get('minimum_soc',policy()['sale_soc']):await battery.stop('reserve')
-     await battery.tick();await handle_native_stops()
+     if battery.record.get('purpose')=='manual_40':await battery.tick(quotes=quotes())
+     else:await battery.tick()
+     await handle_native_stops()
      if battery.active:
       last_reason='Bateriový segment · '+battery.record.get('phase','')+f" · rezerva {battery.record.get('minimum_soc',60)} %."
-      if battery.record.get('purpose') not in ('commission','automatic') and battery.record.get('phase')!='stopping' and time.time()<battery.record['end']:
+      if battery.record.get('purpose') not in ('commission','automatic','manual_40') and battery.record.get('phase')!='stopping' and time.time()<battery.record['end']:
        block=prefs.get('selected_block') if battery.record.get('purpose')=='automatic' else {'start':battery.record['start'],'end':battery.record['end']}
        if not isinstance(block,dict):await battery.stop('selected_block_missing')
        else:
@@ -782,27 +894,42 @@ async def async_setup_sales(hass,config,charge_controller):
        await c.stop('price');await handle_stop()
     if was_active:return
     if not active() and ready and healthy():
-     if prefs.get('automatic') and not prefs.get('inhibited') and not await ensure_house_profile():
-      last_reason='Domácí program neodpovídá pevným ochranám. HA jej nepřepisuje.';return
+     if prefs.get('automatic') and not prefs.get('inhibited'):
+      try:
+       if not await ensure_house_profile():
+        last_reason='Domácí program neodpovídá pevným ochranám. HA jej nepřepisuje.';return
+      except TimeoutError as exc:
+       last_reason='Čekám na přímé ověření měniče; plán zůstává zapnutý.'
+       try:await event('idle_native_read_timeout',{'source':'house_profile_admission','error':type(exc).__name__+': '+str(exc),'captured_at':time.time()})
+       except Exception:pass
+       return
      p=current_price();soc=fresh_number('sensor.inverter_battery');pv=fresh_number('sensor.inverter_pv_power')
      future=quotes();block=await select_block(future)
      decision=sale_decision(block,p,soc,pv)
      signature=(decision['mode'],decision['reason'],p['start'] if p else None,prefs['automatic'],block['start'] if block else None)
      if signature!=last_decision:
-      await event('decision',{'decision':decision,'price':p,'automatic':prefs['automatic'],'selected_block':block,'policy':'simple_daily_block','forecast_is_informational':True});last_decision=signature
+      await event('decision',{'decision':decision,'price':p,'automatic':prefs['automatic'],'selected_block':block,'policy':'simple_daily_block','forecast_is_informational':False});last_decision=signature
      last_reason=decision['reason']
      if prefs['automatic'] and not prefs.get('inhibited'):
+      eligible=(decision['mode']=='battery' and decision['power_w']>=100 or decision['mode']=='bias' or decision['mode']=='pv' and prefs['pv_verified'])
+      if eligible:
+       try:await verify_baseline()
+       except TimeoutError as exc:
+        # These are read-only checks before starting any export transaction.
+        last_reason='Čekám na přímé ověření měniče; plán zůstává zapnutý.'
+        try:await event('idle_native_read_timeout',{'source':'baseline_admission','error':type(exc).__name__+': '+str(exc),'captured_at':time.time()})
+        except Exception:pass
+        return
       if decision['mode']=='battery' and decision['power_w']>=100:
-       await verify_baseline()
        operating_end=automatic_window_end(block)
        if operating_end is not None:
-        await battery.start(cap(),min(60,(operating_end-time.time())/60),policy()['sale_soc'],quotes(),purpose='automatic',window_end=operating_end,maximum_power_w=cap(),business_block=block)
+        await battery.start(cap(),min(60,(operating_end-time.time())/60),sale_floor(block),quotes(),purpose='automatic',window_end=operating_end,maximum_power_w=cap(),business_block=block)
         last_reason='Bateriový prodej připraven přes HA; čekám na potvrzení dodávky.'
        elif operating_end is None:last_reason='Před půlnocí již nelze bezpečně dokončit další bateriový segment; automatika čeká.'
       elif decision['mode']=='bias':
-       await verify_baseline();await c.start('bias',policy()['bias_w'],60,minimum_soc=home_floor(),purpose='automatic')
+       await c.start('bias',policy()['bias_w'],60,minimum_soc=home_floor(),purpose='automatic')
       elif decision['mode']=='pv' and prefs['pv_verified']:
-       await verify_baseline();await c.start('pv',cap(),15,minimum_soc=policy()['sale_soc'],purpose='automatic')
+       await c.start('pv',cap(),15,minimum_soc=policy()['sale_soc'],purpose='automatic')
    except Exception as exc:
     runtime_error=str(exc) or type(exc).__name__
     prefs['last_controller_error']={'at':time.time(),'error':runtime_error,'sale_id':c.record.get('id') or battery.record.get('id')}
@@ -829,10 +956,13 @@ async def async_setup_sales(hass,config,charge_controller):
  async_register_admin_service(hass,DOMAIN,'configure_policy',service_policy,vol.Schema({vol.Required('changes'):dict,vol.Required('expected_revision'):str}))
  async_register_admin_service(hass,DOMAIN,'resume_confirmed_sale',service_resume,vol.Schema({vol.Required('stop_id'):str}))
  async_register_admin_service(hass,DOMAIN,'start_sale',service_start,vol.Schema({vol.Optional('mode'):vol.In(['pv','battery']),vol.Optional('power_w'):vol.All(vol.Coerce(float),vol.Range(min=100,max=9300)),vol.Optional('duration_minutes'):vol.All(vol.Coerce(float),vol.Range(min=1,max=60))}))
+ async_register_admin_service(hass,DOMAIN,'start_sale_to_40',start_sale_to_40,vol.Schema({}))
+ async_register_admin_service(hass,DOMAIN,'stop_sale_to_40',stop_sale_to_40,vol.Schema({}))
  async_register_admin_service(hass,DOMAIN,'stop_sale',service_stop,vol.Schema({}))
  async_register_admin_service(hass,DOMAIN,'set_sales_automatic',service_auto,vol.Schema({vol.Required('enabled'):bool}))
  hass.http.register_view(HistoryView(hass,journal,snapshot))
  hass.http.register_view(DiagnosticsView(snapshot))
+ hass.http.register_view(DailyEvidenceView(hass,journal))
  hass.data[KEY]={'controller':c,'window':window,'battery_controller':battery,'battery_sale':battery,'controllers':[c,battery,window],
   'busy':lambda:lock.locked(),'clock_sync_active':False,'settings':prefs,'configure':configure,'configure_policy':configure_policy,'report':report,'journal':journal,'start':start_sale,'stop':stop_sale,'bias_probe':bias_probe,'commission_battery':commission_battery,'zero_import_target':zero_import_target}
  for platform in ('number','select','switch'):hass.async_create_task(discovery.async_load_platform(hass,platform,DOMAIN,{},config))
@@ -841,6 +971,9 @@ async def async_setup_sales(hass,config,charge_controller):
  try:planning=await async_setup_planning(hass)
  except Exception:planning=None
  hass.data[KEY]['planning']=planning
+ try:weather_planning=await async_setup_weather_reserve(hass)
+ except Exception:weather_planning=None
+ hass.data[KEY]['weather_planning']=weather_planning
  if hass.is_running:hass.async_create_task(tick())
  else:hass.bus.async_listen_once('homeassistant_started',tick)
  await report()

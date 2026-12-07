@@ -1,7 +1,7 @@
 """Serialized native battery-sale I/O, without any production-unlock policy.
 
-HA production leaves the ordinary house program unchanged and writes only export
-controls. Explicit native maintenance and saved legacy transactions retain their
+Scheduled HA sales write only export controls. A manual sale to 40% also holds
+a temporary native SOC floor through cleanup. Native maintenance and saved transactions retain their
 separate bounded schedule and cleanup path. A weekly mask is not a one-shot timer.
 """
 import asyncio
@@ -11,11 +11,12 @@ import math
 import time
 
 try:
-    from .native_plan import battery_window_plan,native_clock_acceptable
+    from .native_plan import battery_window_plan,native_clock_acceptable,positive_sale_end
 except ImportError:
-    from native_plan import battery_window_plan,native_clock_acceptable
+    from native_plan import battery_window_plan,native_clock_acceptable,positive_sale_end
 
 WRITABLE = {109, 142, 143, 145, 146, *range(148, 160), *range(166, 178)}
+SOC_SLOTS = range(166, 172)
 PROFILE = {0, 98, 111, 130, 213, 219}
 PROTECTIVE = [(142, 2), (143, 0), (145, 0), *((172 + i, 0) for i in range(6))]
 
@@ -179,7 +180,10 @@ class BatterySaleController:
                 and grid is not None and grid >= -100)
 
     async def _write(self, address, value, stage='prepare', protective=False):
-        if self.record.get('ha_controlled') and address not in (142,143,145):
+        manual_soc = self.record.get('purpose') == 'manual_40' and address in SOC_SLOTS
+        if manual_soc and not (stage == 'prepare' and value == 40 or stage == 'restore' and value == self.record['before'][str(address)]):
+            raise ValueError('Invalid manual sale SOC write')
+        if self.record.get('ha_controlled') and address not in (142,143,145) and not manual_soc:
             raise ValueError('HA sale may change export controls only')
         if address not in WRITABLE or type(value) is not int or not 0 <= value <= 65535:
             raise ValueError('Invalid native battery-sale write')
@@ -199,7 +203,7 @@ class BatterySaleController:
                 raise
         # Every ordinary write is guarded after the awaited durable audit.
         if not protective:
-            if stage == 'restore' or address == 109:
+            if stage == 'restore' or address == 109 or manual_soc:
                 # Owner controls can change while the durable audit is awaited.
                 # Compare a fresh physical image before writing the old program.
                 current = (await self._read())['registers']
@@ -237,7 +241,7 @@ class BatterySaleController:
         async with self._lock:
             if self.active:
                 raise ValueError('A native battery sale or cleanup is already active')
-            if purpose not in ('manual', 'automatic', 'commission'):
+            if purpose not in ('manual', 'manual_40', 'automatic', 'commission'):
                 raise ValueError('Unknown battery-sale purpose')
             if purpose == 'commission' and (_number(power_w) not in (500,2000)
                     or _number(duration_minutes) != 5 or _number(minimum_soc) not in (60,90)
@@ -247,10 +251,14 @@ class BatterySaleController:
                 raise ValueError('HA control must be explicitly boolean')
             if purpose=='commission' and ha_controlled:
                 raise ValueError('Commissioning must retain its native proof path')
-            uses_ha = purpose=='automatic' or purpose=='manual' and ha_controlled is True
-            self._sample()
+            manual_to_40 = purpose == 'manual_40'
+            if manual_to_40 and (ha_controlled is not True or minimum_soc != 40 or duration_minutes is not None or window_end is not None):
+                raise ValueError('Manual sale requires HA control with a fixed 40% reserve')
+            uses_ha = purpose=='automatic' or purpose in ('manual','manual_40') and ha_controlled is True
+            admission = {'minimum_soc': 40} if manual_to_40 else None
+            self._sample(admission)
             data = await self._read()
-            s = self._sample()
+            s = self._sample(admission)
             r = data['registers']
             if not self._profile_ok(r) or (r[142], r[145], r[146]) != (2, 0, 255):
                 raise ValueError('Requires ordinary LV lithium Capacity mode without grid charging')
@@ -267,13 +275,18 @@ class BatterySaleController:
             plan = battery_window_plan(data['clock'], self.clock(), power_w, duration_minutes,
                                        minimum_soc, s['voltage_v'], _bms_limit(r), current, house_power,
                                        quotes, valid_until=valid_until, window_end=window_end,
-                                       ha_controlled=uses_ha)
+                                       ha_controlled=uses_ha, manual_to_40=manual_to_40)
             if uses_ha:
                 # Owner policy: SOC60 is an HA stop threshold. The inverter's
                 # ordinary SOC30 schedule remains the independent fallback.
                 plan.update(ha_controlled=True, native_power_fence=False,
                             current_limit_a=min(175, r[109], _bms_limit(r)),
                             notice='HA stops at the sale reserve or deadline; the inverter house schedule is unchanged.')
+            if manual_to_40:
+                if plan['battery_power_w'] < 100:
+                    raise ValueError('Limit vybíjení baterie nestačí pro prodej.')
+                plan['notice'] = 'Ruční prodej do 40 %. Rezerva platí také v časovém programu měniče.'
+                plan['power_w'] = min(plan['power_w'], plan['battery_power_w'])
             maximum = plan['power_w'] if maximum_power_w is None else _number(maximum_power_w)
             if maximum is None or maximum < 100:
                 raise ValueError('Maximum approved power must be a finite value of at least 100 W')
@@ -298,6 +311,9 @@ class BatterySaleController:
             self.error = ''
             try:
                 await self.event('battery_native_start', copy.deepcopy(self.record))
+                if manual_to_40:
+                    for address in SOC_SLOTS:
+                        await self._write(address, 40)
                 await self._write(143, plan['power_w'])
                 if not plan.get('ha_controlled'):
                     await self._write(109, plan['current_limit_a'])
@@ -316,6 +332,8 @@ class BatterySaleController:
                 await self._persist()
             except Exception as exc:
                 self.error = type(exc).__name__+': '+str(exc)
+                if exc.__cause__ is not None:
+                    self.error += ' ('+type(exc.__cause__).__name__+': '+str(exc.__cause__)+')'
                 self.record['failure_detail'] = self.error
                 self.record['failure_context'] = self._failure_context()
                 await self._stop('start_failed')
@@ -332,6 +350,8 @@ class BatterySaleController:
         health = context.get('health')
         if isinstance(health,dict):
             issues = health.setdefault('issues',[])
+            if self.record.get('native_read_failure'):
+                issues.append(copy.deepcopy(self.record['native_read_failure']))
             for field,entity in (('voltage_reported_at','sensor.inverter_battery_voltage'),
                                  ('current_reported_at','sensor.inverter_battery_current')):
                 stamp = _number(sample.get(field,sample.get('reported_at')))
@@ -344,7 +364,24 @@ class BatterySaleController:
                 i.get('code') in ('missing','unavailable','stale') for i in issues))
         return context
 
-    async def tick(self):
+    async def raise_reserve(self, minimum_soc):
+        """Raise only the HA threshold; never write native SOC/program registers."""
+        value = _number(minimum_soc)
+        if value is None or not 60 <= value <= 100:
+            raise ValueError('Invalid weather reserve')
+        async with self._lock:
+            if (not self.active or self.record.get('purpose') != 'automatic'
+                    or self.record.get('phase') == 'stopping'):
+                return
+            old = max(self.record.get('minimum_soc',60),self.record.get('plan',{}).get('minimum_soc',60))
+            if value <= old:
+                return
+            self.record['minimum_soc'] = value
+            self.record.setdefault('plan',{})['minimum_soc'] = value
+            self.record['weather_reserve_updated_at'] = self.clock()
+            await self._persist()
+
+    async def tick(self, quotes=None):
         async with self._lock:
             if not self.active:
                 return
@@ -353,11 +390,32 @@ class BatterySaleController:
                 return
             try:
                 if self.record.get('ha_controlled') and self.clock() >= self.record['end']:
-                    await self._stop('deadline')
+                    await self._stop('price' if self.record.get('purpose') == 'manual_40' else 'deadline')
                     return
                 s = self._sample()
+                if self.record.get('purpose') == 'manual_40' and quotes is not None:
+                    # Only extend a still-running sale. A price gap ends this click.
+                    end = positive_sale_end(quotes, self.clock())
+                    if end <= self.clock():
+                        raise _Guard('price')
+                    if end != self.record['end']:
+                        for target in (self.record, self.record['plan']):
+                            target.update(end=end, observer_deadline=end, duration_minutes=(end-target['start'])/60)
+                        await self._persist()
                 if self.clock() - self.record.get('last_native_check', 0) >= 30:
-                    await self._audit_native()
+                    try:
+                        await self._audit_native()
+                    except TimeoutError as exc:
+                        self.record['native_read_failure'] = {
+                            'code':'unavailable','entity_id':'native_controls',
+                            'source':'battery_native_audit','error':type(exc).__name__+': '+str(exc)[:160],
+                            'captured_at':self.clock(),'expected':'fresh physical register snapshot'}
+                        # A timeout may overlap a real protection. Re-read telemetry
+                        # and run every electrical/market guard before classifying it.
+                        self._sample()
+                        if self.record.get('ha_controlled') and self.clock() >= self.record['end']:
+                            raise _Guard('deadline') from exc
+                        raise _Guard('measurement') from exc
                     s = self._sample()
                 now = self.clock()
                 if now < self.record['start']:
@@ -410,6 +468,8 @@ class BatterySaleController:
                 await self._persist()
             except Exception as exc:
                 self.error = type(exc).__name__+': '+str(exc)
+                if exc.__cause__ is not None:
+                    self.error += ' ('+type(exc.__cause__).__name__+': '+str(exc.__cause__)+')'
                 self.record['failure_detail'] = self.error
                 self.record['failure_context'] = self._failure_context()
                 await self._stop(exc.reason if isinstance(exc, _Guard) else 'controller_error')
@@ -435,6 +495,8 @@ class BatterySaleController:
                 await self._persist()
             except Exception as exc:
                 self.error = type(exc).__name__+': '+str(exc)
+                if exc.__cause__ is not None:
+                    self.error += ' ('+type(exc.__cause__).__name__+': '+str(exc.__cause__)+')'
                 self.record['failure_detail'] = self.error
                 await self._stop(exc.reason if isinstance(exc, _Guard) else 'controller_error')
 
@@ -487,7 +549,8 @@ class BatterySaleController:
                 raise ValueError('Native profile changed; ordinary restoration needs review')
             targets = self._restore_targets(r)
             for address in sorted(WRITABLE - {142, 143, 145, 109}):
-                if self.record.get('ha_controlled'):
+                owns_soc = self.record.get('purpose') == 'manual_40' and address in SOC_SLOTS
+                if self.record.get('ha_controlled') and not owns_soc:
                     targets[address] = r[address]
                     continue
                 if r[address] != targets[address]:

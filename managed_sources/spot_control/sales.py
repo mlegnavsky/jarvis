@@ -35,7 +35,8 @@ def after_stop(settings,outcome):
   reason=outcome['original_reason']
  no_surplus=reason in ('no_surplus','house_support') and outcome.get('mode')=='pv' and outcome.get('stop_verified')
  if no_surplus:result['cooldown_until']=time.time()+30
- normal=no_surplus or reason in ('deadline','manual','price','reserve') or reason=='recovery' and outcome.get('purpose')=='automatic' and outcome.get('stop_verified')
+ handoff=reason=='manual_handoff' and outcome.get('stop_verified') is True and not outcome.get('failures')
+ normal=no_surplus or handoff or reason in ('deadline','manual','price','reserve') or reason=='recovery' and outcome.get('purpose')=='automatic' and outcome.get('stop_verified')
  if outcome.get('conflicts'):normal=False
  if not normal:
   result.update(automatic=False,inhibited=True)

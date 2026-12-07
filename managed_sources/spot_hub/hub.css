@@ -14,3 +14,5 @@
 
 
 .actions button{background:#fff}.actions button.running{background:#0875f9;color:#fff;border-color:#0875f9}.actions button.running:hover{background:#0665d9}
+
+.actions [data-action="sale40"]{flex-basis:100%;grid-column:1/-1}

@@ -85,10 +85,19 @@ def _positive_coverage(prices, start, observer_deadline):
     return True
 
 
+def positive_sale_end(quotes, now):
+    """First unpriced or nonpositive quarter after the current continuous run."""
+    prices = _quarter_prices(quotes)
+    end = math.floor(now / 900) * 900
+    while len(prices.get(end, ())) == 1 and prices[end][0] > 0:
+        end += 900
+    return end
+
+
 def battery_window_plan(native_clock, now, power_w, duration_minutes, minimum_soc,
                         battery_voltage, bms_discharge_a, configured_discharge_a,
                         house_program_power, quotes, valid_until=None, window_end=None,
-                        ha_controlled=False):
+                        ha_controlled=False, manual_to_40=False):
     """Return JSON-safe values; reject invalid inputs with ``ValueError``.
 
     ``native_clock`` is an aware datetime, normalized to Europe/Prague; ``now``
@@ -104,7 +113,11 @@ def battery_window_plan(native_clock, now, power_w, duration_minutes, minimum_so
     """
     now = _finite('now', now)
     power_w = _finite('power_w', power_w)
-    duration_minutes = _finite('duration_minutes', duration_minutes)
+    if manual_to_40:
+        if not ha_controlled or duration_minutes is not None or minimum_soc != 40 or window_end is not None:
+            raise ValueError('Manual sale to 40% requires HA control and a fixed reserve')
+    else:
+        duration_minutes = _finite('duration_minutes', duration_minutes)
     minimum_soc = _finite('minimum_soc', minimum_soc)
     battery_voltage = _finite('battery_voltage', battery_voltage)
     bms_discharge_a = _finite('bms_discharge_a', bms_discharge_a)
@@ -119,7 +132,7 @@ def battery_window_plan(native_clock, now, power_w, duration_minutes, minimum_so
         if window_end <= now:
             raise ValueError('Selected business block has ended')
 
-    if not (0 < duration_minutes <= 60 if ha_controlled else 5 <= duration_minutes <= 60):
+    if not manual_to_40 and not (0 < duration_minutes <= 60 if ha_controlled else 5 <= duration_minutes <= 60):
         raise ValueError('Native window duration must be 5..60 minutes')
     if not 0 <= minimum_soc <= 98:
         raise ValueError('Native minimum SOC must be 0..98 percent')
@@ -135,18 +148,21 @@ def battery_window_plan(native_clock, now, power_w, duration_minutes, minimum_so
         raise ValueError('Existing house-program power must be 1..65535 W')
     if ha_controlled:
         # No TOU program is written, so its boundaries and clock are irrelevant.
-        end = min(now + duration_minutes * 60, window_end if window_end is not None else float('inf'))
+        end = (positive_sale_end(quotes, now) if manual_to_40 else
+               min(now + duration_minutes * 60, window_end if window_end is not None else float('inf')))
         if end - now < 10:
             raise ValueError('No safe HA-controlled sale interval remains')
-        if not _positive_coverage(_quarter_prices(quotes), now, math.nextafter(end, -math.inf)):
+        if not manual_to_40 and not _positive_coverage(_quarter_prices(quotes), now, math.nextafter(end, -math.inf)):
             raise ValueError('HA sale requires unique positive prices for the whole interval')
         current_limit_a = math.floor(min(175, configured_discharge_a, bms_discharge_a,
                                          math.floor(10000 / battery_voltage)))
-        return {'start':now, 'end':end, 'observer_deadline':end, 'arm_until':now+60,
+        # This one action must verify six SOC registers before arming export.
+        arm_until = min(now + 180, end - 10) if manual_to_40 else now + 60
+        return {'start':now, 'end':end, 'observer_deadline':end, 'arm_until':arm_until,
                 'duration_minutes':(end-now)/60, 'ha_controlled':True,
                 'native_power_fence':False, 'current_limit_a':current_limit_a,
                 'battery_power_w':math.floor(min(10000, house_program_power, current_limit_a*battery_voltage)),
-                'power_w':min(9300, math.floor(power_w)), 'minimum_soc':max(60,math.ceil(minimum_soc)),
+                'power_w':min(9300, math.floor(power_w)), 'minimum_soc':40 if manual_to_40 else max(60,math.ceil(minimum_soc)),
                 'mode':'ExportFirst', 'enable_at':now, 'production_verified':False,
                 'notice':'HA stops at the sale reserve or deadline; the inverter house schedule is unchanged.'}
     if (not isinstance(native_clock, datetime) or native_clock.tzinfo is None
